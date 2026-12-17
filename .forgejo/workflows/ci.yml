@@ -1,0 +1,125 @@
+# Continuous integration for DiveOverlay on Forgejo Actions.
+#
+# Every job runs in the official Rust image on Debian trixie. That image has
+# no Node.js, which the JavaScript actions (checkout, cache, upload-artifact)
+# need inside the job container, so the shared setup step installs it from
+# apt together with ffmpeg: the pipeline and sync tests in dive_overlay_core
+# synthesize their clips with `ffmpeg -f lavfi` at runtime. trixie's ffmpeg is
+# 7.1, comfortably past the 5.1 that introduced the `-fps_mode` flag the
+# decoder relies on.
+#
+# The runner needs a label called `docker` that runs jobs in containers (the
+# forgejo-runner default). If yours is registered under another label, change
+# `runs-on` below.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch makes an older run pointless.
+concurrency:
+  group: ${{ forgejo.workflow }}-${{ forgejo.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Fail on any warning, from rustc and clippy alike.
+  RUSTFLAGS: "-D warnings"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: docker
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Install Node.js
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - run: rustup component add rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: docker
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Install Node.js
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - run: rustup component add clippy
+      - name: Cache cargo
+        uses: https://data.forgejo.org/actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: clippy-${{ hashFiles('Cargo.lock') }}
+          restore-keys: clippy-
+      - run: cargo clippy --workspace --all-targets --locked
+
+  test:
+    name: Test
+    runs-on: docker
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Install Node.js and ffmpeg
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs ffmpeg
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - name: Cache cargo
+        uses: https://data.forgejo.org/actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-
+      - run: ffmpeg -hide_banner -version | head -n 1
+      # Tests marked #[ignore] (the live GitHub API check) stay skipped.
+      - run: cargo test --workspace --locked
+
+  build:
+    name: Release build (Linux)
+    # Only for what lands on main or gets tagged; PRs are covered by the jobs above.
+    if: forgejo.event_name != 'pull_request'
+    needs: [fmt, clippy, test]
+    runs-on: docker
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Install Node.js
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - name: Cache cargo
+        uses: https://data.forgejo.org/actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-
+      - run: cargo build --release --workspace --locked
+      - name: Collect binaries
+        run: |
+          mkdir dist
+          cp target/release/dive_overlay_cli target/release/dive_overlay_gui dist/
+          cp README.md LICENSE dist/
+      - uses: https://data.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: dive-overlay-linux-x86_64
+          path: dist/
