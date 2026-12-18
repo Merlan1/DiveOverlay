@@ -1,14 +1,14 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use dive_overlay_core::csv_data::{
-    format_duration, format_signed_duration_precise, load_samples, parse_column_map, parse_duration_to_seconds,
-    parse_fields,
+    format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds, parse_fields,
 };
+use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::probe_video;
 use dive_overlay_core::merge::{finish_merge, plan_merge, MergePlan};
 use dive_overlay_core::overlay::{build_overlay_lines, draw_depth_graph, draw_overlay, OverlayCache};
@@ -16,8 +16,8 @@ use dive_overlay_core::pipeline::{
     extract_frame_at, process_clip, Codec, EncoderInfo, OutputMode, OutputResolution, Preset, ProcessingOptions,
     OUTPUT_RESOLUTIONS,
 };
-use dive_overlay_core::sync::{compute_auto_sync, derive_output_path, AutoSyncParams};
-use dive_overlay_core::{ClipJob, DiveSample, RgbImage};
+use dive_overlay_core::sync::derive_output_path;
+use dive_overlay_core::{ClipJob, RgbImage};
 
 mod update_check;
 use update_check::UpdateStatus;
@@ -43,33 +43,86 @@ fn main() -> eframe::Result {
 #[derive(Clone)]
 struct ClipEntry {
     video_path: PathBuf,
+    /// For a hand-synced clip, the video half of its sync point. Otherwise
+    /// just the position the preview shows.
     video_sync_sec: f64,
+    /// The dive time read off the computer at `video_sync_sec`. Empty until
+    /// the user syncs this clip by hand.
     csv_sync_mmss: String,
     output_path: PathBuf,
+    /// Which dive the clip belongs to and where in it, kept up to date by
+    /// `App::update_clips`. `placement.dive` indexes `App::logs`.
+    placement: ClipPlacement,
 }
 
-/// Auto-sync settings: only the base clip is synced by hand, and every
-/// other clip's CSV sync point is derived from how much later it started
-/// recording (see `dive_overlay_core::sync::compute_auto_sync`). The base
-/// clip's own sync point -- both halves of it -- comes from its row in the
-/// clip table, so the only choice made here is which clip is the base.
-#[derive(Clone)]
-struct AutoSyncConfig {
-    base_clip: PathBuf,
+impl ClipEntry {
+    /// Dive time of the frame at `video_sync_sec`. An unsynced clip is shown
+    /// as if the dive began with it.
+    fn preview_dive_sec(&self) -> f64 {
+        self.placement.sync.map_or(0.0, |sync| sync.dive_start_sec) + self.video_sync_sec
+    }
+}
+
+/// One dive log the user added. A log that can't be read stays in the list
+/// with the reason, rather than disappearing.
+struct LogEntry {
+    path: PathBuf,
+    log: Result<Arc<DiveLog>, String>,
+}
+
+impl LogEntry {
+    fn load(path: PathBuf, column_map: &str) -> Self {
+        let log = parse_column_map(column_map)
+            .and_then(|map| DiveLog::from_bytes(&std::fs::read(&path)?, &map))
+            .map(Arc::new)
+            .map_err(|e| e.to_string());
+        Self { path, log }
+    }
+
+    fn span(&self) -> Option<DiveSpan> {
+        self.log.as_ref().ok().map(|log| log.span())
+    }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Where one dive's combined video goes. With several dives the one path the
+/// user picked gets each log's name appended, numbered if two logs share it.
+fn merge_output_for(chosen: &Path, log_path: &Path, taken: &[PathBuf], several: bool) -> PathBuf {
+    if !several {
+        return chosen.to_path_buf();
+    }
+    let stem = |path: &Path| path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let base = format!("{}_{}", stem(chosen), stem(log_path));
+    let mut candidate = chosen.with_file_name(format!("{base}.mp4"));
+    let mut number = 2;
+    while taken.contains(&candidate) {
+        candidate = chosen.with_file_name(format!("{base}_{number}.mp4"));
+        number += 1;
+    }
+    candidate
+}
+
+/// One dive's share of a run.
+struct DiveRun {
+    name: String,
+    log: Arc<DiveLog>,
+    jobs: Vec<ClipJob>,
+    /// When set, the clips are joined into this one file and their
+    /// individual outputs are demoted to scratch parts.
+    merge_output: Option<PathBuf>,
 }
 
 /// Everything the background worker needs for one run, bundled up so a new
 /// setting doesn't mean threading another positional argument through the
 /// spawn site.
 struct WorkerConfig {
-    csv_path: PathBuf,
-    column_map: HashMap<String, String>,
-    entries: Vec<ClipEntry>,
+    dives: Vec<DiveRun>,
     options: ProcessingOptions,
-    auto_sync: Option<AutoSyncConfig>,
-    /// When set, the clips are joined into this one file and their
-    /// individual outputs are demoted to scratch parts.
-    merge_output: Option<PathBuf>,
 }
 
 enum WorkerEvent {
@@ -110,6 +163,8 @@ impl ClipDialogState {
         }
     }
 
+    /// The edited clip, still without a placement: that depends on the file,
+    /// which may have changed.
     fn validate(&self) -> Result<ClipEntry, String> {
         let video = self.video.trim();
         if video.is_empty() {
@@ -124,13 +179,16 @@ impl ClipDialogState {
             .trim()
             .parse()
             .map_err(|_| "Video sync must be a number.".to_string())?;
-        parse_duration_to_seconds(self.csv_sync.trim()).map_err(|e| format!("CSV sync invalid: {e}"))?;
+        if !self.csv_sync.trim().is_empty() {
+            parse_duration_to_seconds(self.csv_sync.trim()).map_err(|e| format!("CSV sync invalid: {e}"))?;
+        }
 
         Ok(ClipEntry {
             video_path: PathBuf::from(video),
             video_sync_sec,
             csv_sync_mmss: self.csv_sync.trim().to_string(),
             output_path: PathBuf::from(output),
+            placement: ClipPlacement::default(),
         })
     }
 }
@@ -147,10 +205,8 @@ struct PreviewState {
     /// Clip length, so the scrub buttons can't walk off the end of the
     /// video into an opaque "could not read a frame" error.
     duration_sec: f64,
-    /// Cached alongside the frame for the same reason: redrawing on every
-    /// keystroke must not re-parse the whole CSV.
-    samples: Vec<DiveSample>,
-    times: Vec<f64>,
+    /// The clip's dive, cached alongside the frame.
+    log: Arc<DiveLog>,
     /// Edit buffer for the CSV sync field. Half-typed values like `1:` are
     /// held here and only written back to the clip once they parse.
     csv_sync_edit: String,
@@ -172,7 +228,7 @@ fn scrubbed_video_sync(current: f64, delta: f64, duration_sec: f64) -> f64 {
 }
 
 struct App {
-    csv_path: String,
+    logs: Vec<LogEntry>,
     fields: String,
     codec: String,
     preset: String,
@@ -185,7 +241,6 @@ struct App {
     merge_enabled: bool,
     merge_output: String,
     auto_sync: bool,
-    base_clip_index: usize,
     entries: Vec<ClipEntry>,
     selected: Option<usize>,
     status: String,
@@ -206,7 +261,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
-            csv_path: String::new(),
+            logs: Vec::new(),
             fields: "time,depth,temp,pressure,hr".to_string(),
             codec: "auto".to_string(),
             preset: "veryfast".to_string(),
@@ -218,8 +273,7 @@ impl Default for App {
             mode: OutputMode::Overlay,
             merge_enabled: false,
             merge_output: String::new(),
-            auto_sync: false,
-            base_clip_index: 0,
+            auto_sync: true,
             entries: Vec::new(),
             selected: None,
             status: "Ready".to_string(),
@@ -337,22 +391,26 @@ impl App {
     fn ui_general(&mut self, ui: &mut egui::Ui) {
         ui.heading("Dive Data Overlay");
         ui.horizontal(|ui| {
-            ui.label("CSV:");
-            ui.text_edit_singleline(&mut self.csv_path);
-            if ui.button("Browse").clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() {
-                    self.csv_path = path.display().to_string();
+            ui.label("Dive logs (CSV):");
+            if ui.button("Add logs...").clicked() {
+                if let Some(paths) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_files() {
+                    self.add_logs(paths);
                 }
             }
             ui.checkbox(&mut self.interpolate, "Interpolate between samples");
         });
+        self.ui_log_list(ui);
         ui.horizontal(|ui| {
             ui.label("Fields (time,depth,temp,pressure,hr):");
             ui.text_edit_singleline(&mut self.fields);
         });
         ui.horizontal(|ui| {
             ui.label("Column mapping (e.g. time=TIME,depth=Depth):");
-            ui.text_edit_singleline(&mut self.column_map);
+            // On leaving the field, not per keystroke: half a mapping would
+            // make every log unreadable for a moment.
+            if ui.text_edit_singleline(&mut self.column_map).lost_focus() {
+                self.reload_logs();
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Mode:");
@@ -440,6 +498,112 @@ impl App {
         }
     }
 
+    fn ui_log_list(&mut self, ui: &mut egui::Ui) {
+        let mut remove = None;
+        egui::ScrollArea::vertical()
+            .id_salt("logs")
+            .max_height(90.0)
+            .show(ui, |ui| {
+                for (i, entry) in self.logs.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                        ui.strong(file_label(&entry.path));
+                        match &entry.log {
+                            Ok(log) => {
+                                let length = format_duration(log.end_sec());
+                                ui.label(format!("{length} long, {} samples", log.samples.len()));
+                            }
+                            Err(e) => {
+                                ui.colored_label(egui::Color32::RED, format!("Couldn't read this. {e}"));
+                            }
+                        }
+                    });
+                }
+            });
+        if let Some(index) = remove {
+            self.remove_log(index);
+        }
+    }
+
+    fn add_logs(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if !self.logs.iter().any(|entry| entry.path == path) {
+                self.logs.push(LogEntry::load(path, &self.column_map));
+            }
+        }
+        self.update_clips();
+    }
+
+    /// Re-reads every log, picking up a changed column mapping or file.
+    fn reload_logs(&mut self) {
+        for entry in &mut self.logs {
+            *entry = LogEntry::load(entry.path.clone(), &self.column_map);
+        }
+        self.update_clips();
+    }
+
+    fn remove_log(&mut self, index: usize) {
+        self.logs.remove(index);
+        for entry in &mut self.entries {
+            let Some(dive) = entry.placement.dive else { continue };
+            if dive == index {
+                // A sync point says where in *this* dive the clip sits.
+                entry.placement.dive = None;
+                entry.placement.dive_fixed = false;
+                entry.csv_sync_mmss.clear();
+            } else if dive > index {
+                entry.placement.dive = Some(dive - 1);
+            }
+        }
+        self.preview = None;
+        self.update_clips();
+    }
+
+    /// Brings every clip's dive and sync up to date. Call after any change to
+    /// the logs, the clips or their sync fields.
+    fn update_clips(&mut self) {
+        let spans: Vec<Option<DiveSpan>> = self.logs.iter().map(LogEntry::span).collect();
+        let mut placements: Vec<ClipPlacement> = self
+            .entries
+            .iter()
+            .map(|entry| ClipPlacement {
+                sync: parse_duration_to_seconds(&entry.csv_sync_mmss)
+                    .ok()
+                    .map(|csv_sync_sec| ClipSync {
+                        dive_start_sec: csv_sync_sec - entry.video_sync_sec,
+                        from: None,
+                    }),
+                ..entry.placement
+            })
+            .collect();
+        place_clips(&spans, &mut placements, self.auto_sync);
+        for (entry, mut placement) in self.entries.iter_mut().zip(placements) {
+            // Synced against this dive, so a log added later mustn't move it.
+            placement.dive_fixed |= placement.is_synced_by_hand() && placement.dive.is_some();
+            entry.placement = placement;
+        }
+    }
+
+    /// A clip's place in its dive for the table, and whether that looks wrong.
+    fn describe_clip(&self, entry: &ClipEntry) -> (String, bool) {
+        let Some(span) = entry.placement.dive.and_then(|dive| self.logs.get(dive)?.span()) else {
+            return ("-".to_string(), false);
+        };
+        let Some(sync) = entry.placement.sync else {
+            return ("Not synced".to_string(), false);
+        };
+        let start = sync.dive_start_sec;
+        let end = start + entry.placement.duration_sec;
+        // Whole seconds are plenty here, but the sign has to survive.
+        let short = |sec: f64| format_signed_duration_precise(sec.round());
+        let auto = if sync.from.is_some() { " (auto)" } else { "" };
+        let outside = entry.placement.is_outside(&span);
+        let warning = if outside { ", outside the log" } else { "" };
+        (format!("{} to {}{auto}{warning}", short(start), short(end)), outside)
+    }
+
     /// The settings that only mean anything across several clips of one
     /// dive: joining them into a single file, and deriving their sync
     /// points from one another instead of entering each by hand.
@@ -447,7 +611,7 @@ impl App {
         ui.separator();
 
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.merge_enabled, "Combine all clips into one dive video");
+            ui.checkbox(&mut self.merge_enabled, "Combine each dive's clips into one video");
             ui.add_enabled_ui(self.merge_enabled, |ui| {
                 ui.label("Output:");
                 ui.text_edit_singleline(&mut self.merge_output);
@@ -460,58 +624,21 @@ impl App {
         });
         if self.merge_enabled {
             ui.weak(
-                "Sorted by dive time, joined back-to-back with no filler for the gaps. Only the combined file is kept.",
+                "Sorted by dive time, joined back-to-back with no filler for the gaps. Only the combined file is kept. With several dives, each gets its own file with the log's name appended.",
             );
         }
 
-        ui.checkbox(&mut self.auto_sync, "Auto-sync clips from their recording timestamps");
+        if ui
+            .checkbox(
+                &mut self.auto_sync,
+                "Auto-sync each dive's other clips from their recording times",
+            )
+            .changed()
+        {
+            self.update_clips();
+        }
         if self.auto_sync {
-            let names: Vec<String> = self
-                .entries
-                .iter()
-                .map(|e| {
-                    e.video_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                })
-                .collect();
-            let mut base_clip_index = self.base_clip_index;
-
-            ui.horizontal(|ui| {
-                ui.label("Base clip:");
-                let selected_text = names
-                    .get(base_clip_index)
-                    .cloned()
-                    .unwrap_or_else(|| "<none>".to_string());
-                egui::ComboBox::from_id_salt("base_clip")
-                    .selected_text(selected_text)
-                    .show_ui(ui, |ui| {
-                        for (i, name) in names.iter().enumerate() {
-                            ui.selectable_value(&mut base_clip_index, i, name);
-                        }
-                    });
-                // Both halves of the base clip's sync point are read-only
-                // here: they are the base clip's own fields, edited in the
-                // clip table or scrubbed in the sync preview like any other
-                // clip's, and shown here only to make clear which values the
-                // rest are derived from. A second editable copy of the video
-                // sync used to live here, which meant scrubbing the preview
-                // and leaving this box at its default silently anchored every
-                // clip to the wrong frame.
-                let base = self.entries.get(base_clip_index);
-                ui.label("Video sync (s):");
-                ui.strong(
-                    base.map(|e| format!("{:.2}", e.video_sync_sec))
-                        .unwrap_or_else(|| "-".to_string()),
-                );
-                ui.label("CSV sync:");
-                ui.strong(base.map(|e| e.csv_sync_mmss.clone()).unwrap_or_else(|| "-".to_string()));
-                ui.weak("(from the clip table)");
-            });
-
-            self.base_clip_index = base_clip_index;
-            ui.weak("Only the base clip is synced by hand; every other clip's CSV sync is derived from how much later it started recording, read from the clips' start timecode (or their creation time if any clip has none).");
+            ui.weak("Sync one clip per dive by hand (Sync preview); the dive's others follow from how much later they started recording. Syncing another by hand overrides it, and the clips nearest to it then follow that one.");
         }
     }
 
@@ -519,7 +646,7 @@ impl App {
     ///
     /// A dive is normally one camera's worth of consecutive chapters, so the
     /// per-clip dialog's sync fields are pure repetition here: every entry
-    /// starts at 0 and the user syncs only the base clip, letting auto-sync
+    /// starts unsynced and the user syncs one clip per dive, letting auto-sync
     /// place the rest. Sorting uses `creation_time` rather than the start
     /// timecode auto-sync prefers, because it carries a date and so cannot
     /// wrap at midnight; ordering is cosmetic either way, since `plan_merge`
@@ -532,18 +659,20 @@ impl App {
             return;
         };
 
-        let mut probed: Vec<(Option<i64>, String, PathBuf)> = paths
+        self.add_clips(paths);
+    }
+
+    fn add_clips(&mut self, paths: Vec<PathBuf>) {
+        let mut probed: Vec<(Option<i64>, String, PathBuf, ClipPlacement)> = paths
             .into_iter()
             .map(|path| {
-                let recorded_at = probe_video(&path)
-                    .ok()
+                let info = probe_video(&path).ok();
+                let recorded_at = info
+                    .as_ref()
                     .and_then(|info| info.creation_time)
                     .map(|t| t.timestamp_millis());
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                (recorded_at, name, path)
+                let placement = info.map(|info| info.new_placement()).unwrap_or_default();
+                (recorded_at, file_label(&path), path, placement)
             })
             .collect();
         // Files whose timestamp could not be read fall back to name order
@@ -551,7 +680,7 @@ impl App {
         probed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut added = 0;
-        for (_, _, video_path) in probed {
+        for (_, _, video_path, placement) in probed {
             if self.entries.iter().any(|e| e.video_path == video_path) {
                 continue;
             }
@@ -559,10 +688,12 @@ impl App {
                 output_path: derive_output_path(&video_path, None),
                 video_path,
                 video_sync_sec: 0.0,
-                csv_sync_mmss: "0:00".to_string(),
+                csv_sync_mmss: String::new(),
+                placement,
             });
             added += 1;
         }
+        self.update_clips();
         if added > 0 {
             self.log_lines.push(format!("Added {added} clip(s)."));
         }
@@ -583,6 +714,7 @@ impl App {
                 if let Some(idx) = self.selected {
                     self.entries.remove(idx);
                     self.selected = None;
+                    self.update_clips();
                     // Keep an open preview pointing at the same clip (or close
                     // it if that clip is the one just removed) -- otherwise its
                     // +-buttons would silently edit whichever entry shifted
@@ -604,69 +736,129 @@ impl App {
             }
         });
 
-        let entries_snapshot: Vec<(String, f64, String, String)> = self
+        struct Row {
+            name: String,
+            dive: Option<usize>,
+            place: String,
+            outside: bool,
+            csv_sync: String,
+            output: String,
+        }
+        let rows: Vec<Row> = self
             .entries
             .iter()
             .map(|e| {
-                (
-                    e.video_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    e.video_sync_sec,
-                    e.csv_sync_mmss.clone(),
-                    e.output_path.display().to_string(),
-                )
+                let (place, outside) = self.describe_clip(e);
+                Row {
+                    name: file_label(&e.video_path),
+                    dive: e.placement.dive,
+                    place,
+                    outside,
+                    csv_sync: if e.csv_sync_mmss.is_empty() {
+                        "-".to_string()
+                    } else {
+                        format!("{} at {:.2} s", e.csv_sync_mmss, e.video_sync_sec)
+                    },
+                    output: e.output_path.display().to_string(),
+                }
             })
             .collect();
+        let dives: Vec<(usize, String)> = self
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.log.is_ok())
+            .map(|(i, entry)| (i, file_label(&entry.path)))
+            .collect();
+        let mut chosen_dive: Option<(usize, Option<usize>)> = None;
         let selected = self.selected;
         let mut clicked_index: Option<usize> = None;
 
         egui_extras::TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
-            .column(egui_extras::Column::initial(260.0))
-            .column(egui_extras::Column::initial(110.0))
-            .column(egui_extras::Column::initial(90.0))
+            .column(egui_extras::Column::initial(180.0))
+            .column(egui_extras::Column::initial(140.0))
+            .column(egui_extras::Column::initial(210.0))
+            .column(egui_extras::Column::initial(130.0))
             .column(egui_extras::Column::remainder())
             .header(20.0, |mut header| {
                 header.col(|ui| {
                     ui.strong("Video");
                 });
                 header.col(|ui| {
-                    ui.strong("Video Sync (s)");
+                    ui.strong("Dive");
                 });
                 header.col(|ui| {
-                    ui.strong("CSV Sync");
+                    ui.strong("Dive time");
+                });
+                header.col(|ui| {
+                    ui.strong("Synced by hand");
                 });
                 header.col(|ui| {
                     ui.strong("Output");
                 });
             })
             .body(|mut body| {
-                for (i, (name, video_sync, csv_sync, output)) in entries_snapshot.iter().enumerate() {
+                for (i, entry) in rows.iter().enumerate() {
                     body.row(20.0, |mut row| {
                         row.col(|ui| {
-                            if ui.selectable_label(selected == Some(i), name).clicked() {
+                            if ui.selectable_label(selected == Some(i), &entry.name).clicked() {
                                 clicked_index = Some(i);
                             }
                         });
                         row.col(|ui| {
-                            ui.label(format!("{video_sync:.2}"));
+                            let mut dive = entry.dive;
+                            let name = dives.iter().find(|(index, _)| Some(*index) == dive);
+                            egui::ComboBox::from_id_salt(("dive", i))
+                                .width(125.0)
+                                .selected_text(name.map_or("None", |(_, name)| name.as_str()))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut dive, None, "None");
+                                    for (index, name) in &dives {
+                                        ui.selectable_value(&mut dive, Some(*index), name);
+                                    }
+                                });
+                            if dive != entry.dive {
+                                chosen_dive = Some((i, dive));
+                            }
                         });
                         row.col(|ui| {
-                            ui.label(csv_sync);
+                            if entry.outside {
+                                ui.colored_label(egui::Color32::from_rgb(184, 92, 0), &entry.place);
+                            } else {
+                                ui.label(&entry.place);
+                            }
                         });
                         row.col(|ui| {
-                            ui.label(output);
+                            ui.label(&entry.csv_sync);
+                        });
+                        row.col(|ui| {
+                            ui.label(&entry.output);
                         });
                     });
                 }
             });
 
+        if let Some((index, dive)) = chosen_dive {
+            self.choose_dive(index, dive);
+        }
         if let Some(i) = clicked_index {
             self.selected = Some(i);
         }
+    }
+
+    /// Moves a clip to the dive the user picked, or to none.
+    fn choose_dive(&mut self, index: usize, dive: Option<usize>) {
+        let entry = &mut self.entries[index];
+        entry.placement.dive = dive;
+        entry.placement.dive_fixed = true;
+        // The old sync point was a time in the other dive.
+        entry.csv_sync_mmss.clear();
+        if self.preview.as_ref().is_some_and(|preview| preview.clip_index == index) {
+            self.preview = None;
+        }
+        self.update_clips();
     }
 
     fn ui_clip_dialog(&mut self, ctx: &egui::Context) {
@@ -703,7 +895,7 @@ impl App {
                     ui.text_edit_singleline(&mut dialog.video_sync);
                 });
                 ui.horizontal(|ui| {
-                    ui.label("CSV sync (mm:ss or hh:mm:ss):");
+                    ui.label("CSV sync (mm:ss or hh:mm:ss, empty for auto-sync):");
                     ui.text_edit_singleline(&mut dialog.csv_sync);
                 });
                 ui.horizontal(|ui| {
@@ -737,8 +929,16 @@ impl App {
                     // open; writing back into a shifted slot would edit the
                     // wrong clip, so a stale index just drops the edit.
                     if let Some(slot) = self.entries.get_mut(editing_index) {
-                        *slot = entry;
+                        let placement = if slot.video_path == entry.video_path {
+                            slot.placement
+                        } else {
+                            probe_video(&entry.video_path)
+                                .map(|info| info.new_placement())
+                                .unwrap_or_default()
+                        };
+                        *slot = ClipEntry { placement, ..entry };
                     }
+                    self.update_clips();
                 }
                 Err(e) => dialog.error = Some(e),
             }
@@ -818,6 +1018,16 @@ impl App {
                         }
                     }
                 });
+                let synced_from = self
+                    .entries
+                    .get(clip_index)
+                    .and_then(|entry| self.entries.get(entry.placement.sync?.from?));
+                if let Some(base) = synced_from {
+                    ui.weak(format!(
+                        "Synced automatically from {}. Enter the dive time only if the overlay is off.",
+                        file_label(&base.video_path)
+                    ));
+                }
                 if let Some(error) = self.preview.as_ref().and_then(|p| p.csv_sync_error.as_ref()) {
                     ui.colored_label(egui::Color32::RED, error);
                 }
@@ -844,6 +1054,7 @@ impl App {
             if let Some(entry) = self.entries.get_mut(clip_index) {
                 entry.video_sync_sec = scrubbed_video_sync(entry.video_sync_sec, delta, duration);
             }
+            self.update_clips();
             self.refresh_preview_frame(ctx);
         } else if reload {
             self.render_preview(clip_index, ctx);
@@ -853,11 +1064,18 @@ impl App {
                 .as_ref()
                 .map(|p| p.csv_sync_edit.clone())
                 .unwrap_or_default();
-            match parse_duration_to_seconds(&text) {
+            // Emptying the field takes the sync point back.
+            let parsed = if text.trim().is_empty() {
+                Ok(0.0)
+            } else {
+                parse_duration_to_seconds(&text)
+            };
+            match parsed {
                 Ok(_) => {
                     if let Some(entry) = self.entries.get_mut(clip_index) {
-                        entry.csv_sync_mmss = text;
+                        entry.csv_sync_mmss = text.trim().to_string();
                     }
+                    self.update_clips();
                     if let Some(preview) = self.preview.as_mut() {
                         preview.csv_sync_error = None;
                     }
@@ -875,9 +1093,10 @@ impl App {
         }
     }
 
-    /// Opens (or fully reloads) the preview: re-reads the CSV, re-probes the
+    /// Opens (or fully reloads) the preview: re-reads the logs, re-probes the
     /// clip and seeks to the current video sync point.
     fn render_preview(&mut self, idx: usize, ctx: &egui::Context) {
+        self.reload_logs();
         match self.try_render_preview(idx, ctx) {
             Ok(preview) => self.preview = Some(preview),
             Err(e) => self.log_lines.push(format!("Preview failed: {e}")),
@@ -885,7 +1104,7 @@ impl App {
     }
 
     /// Re-seeks after the scrub buttons moved the video sync point, keeping
-    /// the CSV samples already loaded for this preview.
+    /// the log already loaded for this preview.
     fn refresh_preview_frame(&mut self, ctx: &egui::Context) {
         let Some(preview) = self.preview.as_ref() else { return };
         let idx = preview.clip_index;
@@ -901,7 +1120,7 @@ impl App {
         };
 
         let preview = self.preview.as_ref().expect("checked above");
-        let drawn = self.draw_preview_frame(idx, &frame, &preview.samples, &preview.times, ctx);
+        let drawn = self.draw_preview_frame(idx, &frame, &preview.log, ctx);
         match drawn {
             Ok((texture, size, lines)) => {
                 let preview = self.preview.as_mut().expect("checked above");
@@ -919,7 +1138,7 @@ impl App {
     fn redraw_preview_overlay(&mut self, ctx: &egui::Context) {
         let Some(preview) = self.preview.as_ref() else { return };
         let idx = preview.clip_index;
-        let drawn = self.draw_preview_frame(idx, &preview.frame, &preview.samples, &preview.times, ctx);
+        let drawn = self.draw_preview_frame(idx, &preview.frame, &preview.log, ctx);
         match drawn {
             Ok((texture, size, lines)) => {
                 let preview = self.preview.as_mut().expect("checked above");
@@ -938,8 +1157,7 @@ impl App {
         &self,
         idx: usize,
         frame: &RgbImage,
-        samples: &[DiveSample],
-        times: &[f64],
+        log: &DiveLog,
         ctx: &egui::Context,
     ) -> anyhow::Result<(egui::TextureHandle, egui::Vec2, Vec<String>)> {
         let entry = self
@@ -947,13 +1165,14 @@ impl App {
             .get(idx)
             .ok_or_else(|| anyhow::anyhow!("Invalid clip index"))?;
         let fields = parse_fields(&self.fields)?;
-        let csv_sync_sec = parse_duration_to_seconds(&entry.csv_sync_mmss)?;
+        let dive_sec = entry.preview_dive_sec();
+        let (samples, times) = (&log.samples, &log.times);
 
         let mut frame = frame.clone();
-        let lines = build_overlay_lines(&fields, samples, times, csv_sync_sec, self.interpolate);
+        let lines = build_overlay_lines(&fields, samples, times, dive_sec, self.interpolate);
         draw_overlay(&mut frame, &lines, &mut OverlayCache::new());
         if self.show_graph {
-            draw_depth_graph(&mut frame, samples, times, csv_sync_sec, &mut OverlayCache::new());
+            draw_depth_graph(&mut frame, samples, times, dive_sec, &mut OverlayCache::new());
         }
 
         let (w, h) = frame.dimensions();
@@ -971,18 +1190,17 @@ impl App {
             anyhow::bail!("Video not found: {}", entry.video_path.display());
         }
 
-        let csv_path = PathBuf::from(self.csv_path.trim());
-        if self.csv_path.trim().is_empty() || !csv_path.exists() {
-            anyhow::bail!("Please select a valid CSV file first.");
-        }
-
-        let column_map = parse_column_map(&self.column_map)?;
-        let samples = load_samples(&csv_path, &column_map)?;
-        let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
+        let log = entry
+            .placement
+            .dive
+            .and_then(|dive| self.logs.get(dive)?.log.clone().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("No dive log for this clip. Add its log, or pick its dive in the clip table.")
+            })?;
         let duration_sec = probe_video(&entry.video_path)?.duration_sec.unwrap_or(0.0);
 
         let frame = extract_frame_at(&entry.video_path, entry.video_sync_sec)?;
-        let (texture, size, lines) = self.draw_preview_frame(idx, &frame, &samples, &times, ctx)?;
+        let (texture, size, lines) = self.draw_preview_frame(idx, &frame, &log, ctx)?;
 
         Ok(PreviewState {
             clip_index: idx,
@@ -991,8 +1209,7 @@ impl App {
             size,
             lines,
             duration_sec,
-            samples,
-            times,
+            log,
             csv_sync_edit: entry.csv_sync_mmss.clone(),
             csv_sync_error: None,
         })
@@ -1036,14 +1253,9 @@ impl App {
             return;
         }
 
-        let csv_path = PathBuf::from(self.csv_path.trim());
-        if self.csv_path.trim().is_empty() {
-            self.log_lines.push("Error: please select a CSV file.".to_string());
-            return;
-        }
-        if !csv_path.exists() {
-            self.log_lines
-                .push(format!("Error: CSV not found: {}", csv_path.display()));
+        self.reload_logs();
+        if self.logs.is_empty() {
+            self.log_lines.push("Error: please add a dive log (CSV).".to_string());
             return;
         }
         if self.entries.is_empty() {
@@ -1058,13 +1270,10 @@ impl App {
                 return;
             }
         };
-        let column_map = match parse_column_map(&self.column_map) {
-            Ok(m) => m,
-            Err(e) => {
-                self.log_lines.push(format!("Error: invalid column mapping: {e}"));
-                return;
-            }
-        };
+        if let Err(e) = parse_column_map(&self.column_map) {
+            self.log_lines.push(format!("Error: invalid column mapping: {e}"));
+            return;
+        }
 
         for entry in &self.entries {
             if !entry.video_path.exists() {
@@ -1095,23 +1304,15 @@ impl App {
             None
         };
 
-        let auto_sync = if self.auto_sync {
-            let Some(entry) = self.entries.get(self.base_clip_index) else {
-                self.log_lines
-                    .push("Error: please select a base clip for auto-sync.".to_string());
-                return;
-            };
-            Some(AutoSyncConfig {
-                base_clip: entry.video_path.clone(),
-            })
-        } else {
-            None
-        };
+        let dives = self.plan_dives(merge_output.as_deref());
+        if dives.is_empty() {
+            self.log_lines
+                .push("Error: no clip is synced. Select one, open Sync preview and enter its dive time.".to_string());
+            return;
+        }
 
         let config = WorkerConfig {
-            csv_path,
-            column_map,
-            entries: self.entries.clone(),
+            dives,
             options: ProcessingOptions {
                 fields,
                 codec,
@@ -1122,8 +1323,6 @@ impl App {
                 mode: self.mode,
                 interpolate: self.interpolate,
             },
-            auto_sync,
-            merge_output,
         };
 
         self.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1146,6 +1345,74 @@ impl App {
         });
         self.worker_handle = Some(handle);
     }
+
+    /// Groups the synced clips by dive, logging where each one was placed and
+    /// which ones are left out.
+    fn plan_dives(&mut self, merge_output: Option<&Path>) -> Vec<DiveRun> {
+        let mut lines = Vec::new();
+        for entry in &self.entries {
+            let name = file_label(&entry.video_path);
+            if entry.placement.dive.is_none() {
+                lines.push(format!("Skipped {name}: it matches no dive log."));
+            } else if entry.placement.sync.is_none() {
+                lines.push(format!("Skipped {name}: it isn't synced."));
+            }
+        }
+
+        let mut dives = Vec::new();
+        let mut log_paths = Vec::new();
+        for (index, log_entry) in self.logs.iter().enumerate() {
+            let Ok(log) = &log_entry.log else { continue };
+            let log_name = file_label(&log_entry.path);
+            let mut jobs = Vec::new();
+            for entry in self.entries.iter().filter(|e| e.placement.dive == Some(index)) {
+                let Some(sync) = entry.placement.sync else { continue };
+                let name = file_label(&entry.video_path);
+                lines.push(format!(
+                    "{name} -> starts at dive time {} ({log_name}{})",
+                    format_signed_duration_precise(sync.dive_start_sec),
+                    if sync.from.is_some() { ", auto-sync" } else { "" },
+                ));
+                if entry.placement.is_outside(&log.span()) {
+                    lines.push(format!(
+                        "Warning: {name} lies outside the logged dive. Is it from a different dive?"
+                    ));
+                } else if sync.dive_start_sec < 0.0 {
+                    lines.push(format!(
+                        "Warning: {name} starts before dive time 0:00; its first frames will show no telemetry."
+                    ));
+                }
+                jobs.push(ClipJob {
+                    video_path: entry.video_path.clone(),
+                    output_path: entry.output_path.with_extension("mp4"),
+                    dive_start_sec: sync.dive_start_sec,
+                    video_start_utc: None,
+                });
+            }
+            if !jobs.is_empty() {
+                log_paths.push(log_entry.path.clone());
+                dives.push(DiveRun {
+                    name: log_name,
+                    log: log.clone(),
+                    jobs,
+                    merge_output: None,
+                });
+            }
+        }
+
+        // Only now is it known whether the combined files need telling apart.
+        if let Some(chosen) = merge_output {
+            let mut taken = Vec::new();
+            for log_path in &log_paths {
+                taken.push(merge_output_for(chosen, log_path, &taken, log_paths.len() > 1));
+            }
+            for (dive, path) in dives.iter_mut().zip(taken) {
+                dive.merge_output = Some(path);
+            }
+        }
+        self.log_lines.extend(lines);
+        dives
+    }
 }
 
 fn run_worker(
@@ -1154,61 +1421,61 @@ fn run_worker(
     tx: &Sender<WorkerEvent>,
     ctx: &egui::Context,
 ) -> Result<bool, String> {
-    let WorkerConfig {
-        csv_path,
-        column_map,
-        entries,
-        options,
-        auto_sync,
-        merge_output,
-    } = config;
+    let WorkerConfig { mut dives, options } = config;
 
-    let samples = load_samples(&csv_path, &column_map).map_err(|e| e.to_string())?;
-    let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
-
-    let mut jobs = entries
-        .iter()
-        .map(|entry| {
-            Ok(ClipJob {
-                video_path: entry.video_path.clone(),
-                output_path: entry.output_path.with_extension("mp4"),
-                dive_start_sec: parse_duration_to_seconds(&entry.csv_sync_mmss).map_err(|e| e.to_string())?
-                    - entry.video_sync_sec,
-                video_start_utc: None,
-            })
-        })
-        .collect::<Result<Vec<ClipJob>, String>>()?;
-
-    if let Some(auto) = &auto_sync {
-        let params = AutoSyncParams {
-            base_clip: &auto.base_clip,
-        };
-        let report = compute_auto_sync(&mut jobs, &times, &params).map_err(|e| e.to_string())?;
-        let _ = tx.send(WorkerEvent::Log(format!(
-            "Auto-sync: clips placed by {}.",
-            report.source.label()
-        )));
-        for job in &jobs {
-            let _ = tx.send(WorkerEvent::Log(format!(
-                "Auto-sync: {} -> starts at dive time {}",
-                job.video_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                format_signed_duration_precise(job.dive_start_sec),
-            )));
-        }
-        for warning in &report.warnings {
-            let _ = tx.send(WorkerEvent::Log(format!("Warning: {warning}")));
-        }
-        ctx.request_repaint();
+    // Probed up front, so the bar covers the whole run and not each dive.
+    let mut progress = RunProgress::default();
+    for job in dives.iter().flat_map(|dive| &dive.jobs) {
+        let info = probe_video(&job.video_path).map_err(|e| e.to_string())?;
+        let frames = info.estimated_frames.unwrap_or(0).max(1);
+        progress.clip_frames.insert(job.video_path.clone(), frames);
+        progress.total_frames += frames;
     }
+
+    let several = dives.len() > 1;
+    for dive in &mut dives {
+        if several {
+            let _ = tx.send(WorkerEvent::Log(format!("Dive {}:", dive.name)));
+        }
+        // Combining the previous dive left its own label behind.
+        let _ = tx.send(WorkerEvent::Status("Processing...".to_string()));
+        if !run_dive(dive, &options, &mut progress, cancel_flag, tx, ctx)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Frame counts across the whole run, for one continuous progress bar.
+#[derive(Default)]
+struct RunProgress {
+    clip_frames: HashMap<PathBuf, u64>,
+    total_frames: u64,
+    done_frames: u64,
+}
+
+/// Processes one dive's clips and combines them if asked to. `Ok(false)`
+/// means cancelled.
+fn run_dive(
+    dive: &mut DiveRun,
+    options: &ProcessingOptions,
+    progress: &mut RunProgress,
+    cancel_flag: &Arc<AtomicBool>,
+    tx: &Sender<WorkerEvent>,
+    ctx: &egui::Context,
+) -> Result<bool, String> {
+    let DiveRun {
+        log,
+        jobs,
+        merge_output,
+        ..
+    } = dive;
 
     // Planning the merge both orders the jobs by dive time and redirects
     // them to scratch part files, so the loop below already writes the
     // parts in the order they will be joined.
     let plan = match &merge_output {
-        Some(path) => Some(plan_merge(&mut jobs, path).map_err(|e| e.to_string())?),
+        Some(path) => Some(plan_merge(jobs, path).map_err(|e| e.to_string())?),
         None => None,
     };
     // A failed or cancelled merged run keeps its finished parts rather than
@@ -1219,14 +1486,7 @@ fn run_worker(
     };
 
     let total = jobs.len();
-    let mut clip_frame_totals = Vec::with_capacity(total);
-    for job in &jobs {
-        let info = probe_video(&job.video_path).map_err(|e| e.to_string())?;
-        clip_frame_totals.push(info.estimated_frames.unwrap_or(0).max(1));
-    }
-    let total_frames_all: u64 = clip_frame_totals.iter().sum::<u64>().max(total as u64).max(1);
-
-    let mut base_done_frames: u64 = 0;
+    let total_frames_all = progress.total_frames;
 
     for (idx, job) in jobs.iter().enumerate() {
         let _ = tx.send(WorkerEvent::Log(format!(
@@ -1244,7 +1504,8 @@ fn run_worker(
         )));
         ctx.request_repaint();
 
-        let clip_total = clip_frame_totals[idx];
+        let clip_total = progress.clip_frames[&job.video_path];
+        let base_done_frames = progress.done_frames;
 
         let tx_progress = tx.clone();
         let ctx_progress = ctx.clone();
@@ -1253,9 +1514,9 @@ fn run_worker(
         let mut last_done: u64 = 0;
         let completed = process_clip(
             job,
-            &samples,
-            &times,
-            &options,
+            &log.samples,
+            &log.times,
+            options,
             cancel_flag,
             move |done, total_reported| {
                 let effective_total = if total_reported > 0 { total_reported } else { clip_total };
@@ -1293,8 +1554,8 @@ fn run_worker(
             return Ok(false);
         }
 
-        base_done_frames += clip_total;
-        let percent = (base_done_frames as f64 * 100.0 / total_frames_all as f64) as f32;
+        progress.done_frames += clip_total;
+        let percent = (progress.done_frames as f64 * 100.0 / total_frames_all as f64) as f32;
         let _ = tx.send(WorkerEvent::Progress(percent));
         let _ = tx.send(WorkerEvent::Log(format!(
             "[{}/{}] Done: {}",
@@ -1323,7 +1584,7 @@ fn run_worker(
             plan,
             merge_output,
             options.mode,
-            &options,
+            options,
             cancel_flag,
             move |done, total| {
                 if total <= 0.0 || (last_sent.elapsed().as_secs_f64() < 0.25 && done < total) {
@@ -1357,7 +1618,6 @@ fn run_worker(
 mod tests {
     use super::*;
     use dive_overlay_core::model::Field;
-    use std::path::Path;
     use std::process::Command;
 
     fn make_test_dir(name: &str) -> PathBuf {
@@ -1380,33 +1640,31 @@ mod tests {
         path
     }
 
-    fn worker_config(csv_path: PathBuf, entries: Vec<ClipEntry>, fields: Vec<Field>) -> WorkerConfig {
-        WorkerConfig {
-            csv_path,
-            column_map: HashMap::new(),
-            entries,
-            options: ProcessingOptions {
-                fields,
-                codec: Codec::Auto,
-                preset: Preset::VeryFast,
-                hw_accel: false,
-                show_graph: false,
-                resolution: OutputResolution::Original,
-                mode: OutputMode::Overlay,
-                interpolate: false,
-            },
-            auto_sync: None,
-            merge_output: None,
+    fn options(fields: Vec<Field>) -> ProcessingOptions {
+        ProcessingOptions {
+            fields,
+            codec: Codec::Auto,
+            preset: Preset::VeryFast,
+            hw_accel: false,
+            show_graph: false,
+            resolution: OutputResolution::Original,
+            mode: OutputMode::Overlay,
+            interpolate: false,
         }
     }
 
-    fn entry(video_path: PathBuf, csv_sync_mmss: &str, output_path: PathBuf) -> ClipEntry {
-        ClipEntry {
-            video_path,
-            video_sync_sec: 0.0,
-            csv_sync_mmss: csv_sync_mmss.to_string(),
-            output_path,
+    /// An app as the user would have set it up: one log, and the given clips
+    /// synced by hand at video second 0.
+    fn app_with(csv_path: &Path, clips: &[(&Path, &str)]) -> App {
+        let mut app = App::default();
+        app.add_logs(vec![csv_path.to_path_buf()]);
+        app.add_clips(clips.iter().map(|(path, _)| path.to_path_buf()).collect());
+        for (path, csv_sync) in clips {
+            let entry = app.entries.iter_mut().find(|e| e.video_path == *path).unwrap();
+            entry.csv_sync_mmss = csv_sync.to_string();
         }
+        app.update_clips();
+        app
     }
 
     #[test]
@@ -1435,13 +1693,12 @@ mod tests {
         let clip = synth_clip(&dir, "input.mp4", 1, 5);
         let csv_path = dir.join("dive.csv");
         std::fs::write(&csv_path, "sample time (min),sample depth (m)\n0:00,1.0\n0:01,2.0\n").unwrap();
-        let output = dir.join("out.mp4");
+        let output = dir.join("input_overlay.mp4");
 
-        let config = worker_config(
-            csv_path,
-            vec![entry(clip, "0:00", output.clone())],
-            vec![Field::Time, Field::Depth],
-        );
+        let config = WorkerConfig {
+            dives: app_with(&csv_path, &[(&clip, "0:00")]).plan_dives(None),
+            options: options(vec![Field::Time, Field::Depth]),
+        };
 
         let ctx = egui::Context::default();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1470,10 +1727,12 @@ mod tests {
         let dir = make_test_dir("cancelled");
         let clip = synth_clip(&dir, "input.mp4", 2, 10);
         let csv_path = dir.join("dive.csv");
-        std::fs::write(&csv_path, "sample time (min),sample depth (m)\n0:00,1.0\n").unwrap();
-        let output = dir.join("out.mp4");
+        std::fs::write(&csv_path, "sample time (min),sample depth (m)\n0:00,1.0\n0:01,2.0\n").unwrap();
 
-        let config = worker_config(csv_path, vec![entry(clip, "0:00", output.clone())], vec![Field::Depth]);
+        let config = WorkerConfig {
+            dives: app_with(&csv_path, &[(&clip, "0:00")]).plan_dives(None),
+            options: options(vec![Field::Depth]),
+        };
 
         let ctx = egui::Context::default();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1488,67 +1747,103 @@ mod tests {
             .any(|e| matches!(e, WorkerEvent::Log(l) if l.contains("Cancelled"))));
     }
 
-    /// The combine path as the GUI drives it: clips handed over in the wrong
-    /// order, joined into one file, with the scratch parts cleaned up.
-    /// Auto-sync through the GUI's own path: only the base clip is synced by
-    /// hand, and the other's placeholder sync must be replaced.
-    #[test]
-    fn run_worker_auto_syncs_clips_from_the_base_clip() {
-        let dir = make_test_dir("run_worker_auto_sync");
-        let csv_path = dir.join("dive.csv");
-        std::fs::write(
-            &csv_path,
-            "sample time (min),sample depth (m)\n0:00,1.0\n5:00,5.0\n15:00,9.0\n",
-        )
-        .unwrap();
-        let clip = |name: &str, timecode: &str| {
-            let source = synth_clip(&dir, &format!("src_{name}"), 1, 30);
-            let path = dir.join(name);
-            let status = std::process::Command::new("ffmpeg")
-                .args(["-y", "-v", "error", "-i"])
-                .arg(&source)
-                .args(["-c", "copy", "-timecode", timecode])
-                .arg(&path)
-                .status()
-                .unwrap();
-            assert!(status.success());
-            path
-        };
-        let base = clip("base.mp4", "10:00:00:00");
-        let later = clip("later.mp4", "10:05:00:00");
-
-        let mut config = worker_config(
-            csv_path,
-            vec![
-                entry(base.clone(), "2:00", dir.join("base_out.mp4")),
-                entry(later, "0:00", dir.join("later_out.mp4")),
-            ],
-            vec![Field::Time, Field::Depth],
-        );
-        config.auto_sync = Some(AutoSyncConfig { base_clip: base });
-        config.options.mode = OutputMode::Subtitles;
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        assert!(run_worker(config, &cancel, &tx, &egui::Context::default()).unwrap());
-        drop(tx);
-
-        let logs: Vec<String> = rx
-            .iter()
-            .filter_map(|event| match event {
-                WorkerEvent::Log(line) => Some(line),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            logs.iter()
-                .any(|l| l.contains("later.mp4 -> starts at dive time 07:00")),
-            "{logs:?}"
-        );
-        let srt = std::fs::read_to_string(dir.join("later_out.srt")).unwrap();
-        assert!(srt.contains("Dive time: 07:00\nDepth: 5.0 m"), "{srt}");
+    /// A clip stamped with a start timecode and the matching creation time.
+    fn synth_stamped(dir: &Path, name: &str, clock: &str) -> PathBuf {
+        let source = synth_clip(dir, &format!("src_{name}"), 1, 30);
+        let path = dir.join(name);
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&source)
+            .args(["-c", "copy", "-timecode", &format!("{clock}:00")])
+            .args(["-metadata", &format!("creation_time=2026-09-06T{clock}Z")])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
     }
 
+    fn write_dive(dir: &Path, name: &str, start: &str) -> PathBuf {
+        let path = dir.join(name);
+        let mut csv = "date,time,sample time (min),sample depth (m)\n".to_string();
+        for (elapsed, depth) in [("0:00", 1), ("5:00", 5), ("15:00", 9), ("60:00", 0)] {
+            csv += &format!("2026-09-06,{start},{elapsed},{depth}\n");
+        }
+        std::fs::write(&path, csv).unwrap();
+        path
+    }
+
+    /// A day's worth of clips and logs dropped in together: each dive needs
+    /// one hand-synced clip, and ends up in its own combined file.
+    #[test]
+    fn several_dives_are_sorted_synced_and_combined_separately() {
+        let dir = make_test_dir("several_dives");
+        let logs = vec![
+            write_dive(&dir, "TG1.csv", "10:00:00"),
+            write_dive(&dir, "TG2.csv", "14:00:00"),
+        ];
+        let clips = [
+            ("a.mp4", "10:02:00"),
+            ("b.mp4", "10:07:00"),
+            ("between.mp4", "12:00:00"),
+            ("c.mp4", "14:10:00"),
+        ]
+        .map(|(name, clock)| synth_stamped(&dir, name, clock));
+
+        let mut app = App::default();
+        app.add_clips(clips.to_vec());
+        app.add_logs(logs);
+        let dives: Vec<_> = app.entries.iter().map(|e| e.placement.dive).collect();
+        assert_eq!(dives, [Some(0), Some(0), None, Some(1)]);
+
+        app.entries[0].csv_sync_mmss = "2:30".to_string();
+        app.entries[3].csv_sync_mmss = "10:00".to_string();
+        app.update_clips();
+        assert_eq!(app.describe_clip(&app.entries[1]).0, "07:30 to 07:31 (auto)");
+        assert_eq!(app.describe_clip(&app.entries[2]).0, "-");
+
+        let mut run_options = options(vec![Field::Time, Field::Depth]);
+        run_options.mode = OutputMode::Subtitles;
+        let config = WorkerConfig {
+            dives: app.plan_dives(Some(&dir.join("day.mp4"))),
+            options: run_options,
+        };
+        assert!(app.log_lines.iter().any(|l| l.contains("Skipped between.mp4")));
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(run_worker(config, &cancel, &tx, &egui::Context::default()).unwrap());
+
+        let srt = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let first = srt("day_TG1.srt");
+        assert!(first.contains("Dive time: 02:30\nDepth: 1.0 m"), "{first}");
+        assert!(first.contains("Dive time: 07:30\nDepth: 5.0 m"), "{first}");
+        assert!(!first.contains("Dive time: 10:00"), "{first}");
+        assert!(srt("day_TG2.srt").contains("Dive time: 10:00\nDepth: 5.0 m"));
+        assert!(dir.join("day_TG1.mp4").exists() && dir.join("day_TG2.mp4").exists());
+    }
+
+    #[test]
+    fn choosing_a_dive_and_removing_its_log_reset_the_sync() {
+        let dir = make_test_dir("choose_dive");
+        let clip = synth_stamped(&dir, "a.mp4", "10:02:00");
+        let mut app = app_with(&write_dive(&dir, "TG1.csv", "10:00:00"), &[(&clip, "2:30")]);
+        app.add_logs(vec![write_dive(&dir, "TG2.csv", "14:00:00")]);
+        assert_eq!(app.entries[0].placement.dive, Some(0));
+
+        app.choose_dive(0, Some(1));
+        assert_eq!(app.entries[0].placement.dive, Some(1));
+        assert_eq!(app.entries[0].placement.sync, None);
+
+        // Removing the *other* log shifts the index but not the choice.
+        app.remove_log(0);
+        assert_eq!(app.entries[0].placement.dive, Some(0));
+        app.remove_log(0);
+        assert_eq!(app.entries[0].placement.dive, None);
+    }
+
+    /// The combine path as the GUI drives it: clips handed over in the wrong
+    /// order, joined into one file, with the scratch parts cleaned up.
     #[test]
     fn run_worker_combines_clips_into_one_file_in_dive_order() {
         let dir = make_test_dir("merged");
@@ -1559,15 +1854,13 @@ mod tests {
         let merged = dir.join("dive_full.mp4");
 
         // Listed later-clip-first on purpose: the merge has to reorder them.
-        let mut config = worker_config(
-            csv_path,
-            vec![
-                entry(second.clone(), "5:00", dir.join("second_overlay.mp4")),
-                entry(first.clone(), "0:00", dir.join("first_overlay.mp4")),
-            ],
-            vec![Field::Time, Field::Depth],
-        );
-        config.merge_output = Some(merged.clone());
+        let mut app = app_with(&csv_path, &[(&second, "5:00"), (&first, "0:00")]);
+        app.entries.sort_by(|a, b| b.video_path.cmp(&a.video_path));
+        app.update_clips();
+        let config = WorkerConfig {
+            dives: app.plan_dives(Some(&merged)),
+            options: options(vec![Field::Time, Field::Depth]),
+        };
 
         let ctx = egui::Context::default();
         let (tx, rx) = std::sync::mpsc::channel();

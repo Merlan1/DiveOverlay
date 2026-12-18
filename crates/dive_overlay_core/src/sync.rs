@@ -114,22 +114,6 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Label seconds between two times of day, assuming both clips belong to
-/// one dive and so are far less than 12 hours apart. A start timecode
-/// carries no date, so a dive spanning midnight would otherwise read as a
-/// ~24 hour jump backwards.
-fn timecode_delta(from: f64, to: f64) -> f64 {
-    const DAY: f64 = 86_400.0;
-    let delta = to - from;
-    if delta < -DAY / 2.0 {
-        delta + DAY
-    } else if delta > DAY / 2.0 {
-        delta - DAY
-    } else {
-        delta
-    }
-}
-
 /// `m:ss` for warning text, keeping the sign for clips landing before the
 /// dive log starts.
 fn format_signed_duration(seconds: f64) -> String {
@@ -194,7 +178,6 @@ pub fn compute_auto_sync(
         ClipStartSource::CreationTime
     };
 
-    let base_timecode = infos[base_index].timecode_sec;
     let base_creation = infos[base_index].creation_time;
     // The base clip's hand-entered sync point is the anchor every other clip
     // is offset from. It lives on the base clip's own job, already resolved
@@ -209,11 +192,10 @@ pub fn compute_auto_sync(
         let info = &infos[idx];
         let delta_sec = match source {
             // `source` is Timecode only when every clip has one.
-            // The midnight wrap is a property of the label, so it has to be
-            // undone before converting to real seconds.
-            ClipStartSource::Timecode => {
-                timecode_delta(base_timecode.unwrap(), info.timecode_sec.unwrap()) * info.timecode_rate
-            }
+            ClipStartSource::Timecode => info
+                .recording_start()
+                .delta_from(&infos[base_index].recording_start())
+                .expect("every clip has a timecode"),
             ClipStartSource::CreationTime => {
                 let start = info.creation_time.ok_or_else(|| {
                     CoreError::Ffprobe(format!(
@@ -341,15 +323,6 @@ mod tests {
         assert!(parse_datetime_utc("2025-07-05", "15:32:55").is_ok());
         assert!(parse_datetime_text("2025-07-05 15:32:55").is_ok());
         assert!(parse_datetime_text("2025-07-05T15:32:55Z").is_ok());
-    }
-
-    #[test]
-    fn timecode_delta_wraps_across_midnight() {
-        // 23:59:00 -> 00:01:00 is two minutes forward, not 23h58m backward.
-        assert_eq!(timecode_delta(86_340.0, 60.0), 120.0);
-        // ...and the reverse stays negative rather than jumping a day ahead.
-        assert_eq!(timecode_delta(60.0, 86_340.0), -120.0);
-        assert_eq!(timecode_delta(100.0, 400.0), 300.0);
     }
 
     #[test]

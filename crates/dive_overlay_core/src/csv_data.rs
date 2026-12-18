@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use chrono::NaiveDateTime;
+
 use crate::error::CoreError;
 use crate::model::{DiveSample, Field, ALLOWED_FIELD_NAMES};
 
@@ -172,16 +174,44 @@ pub fn read_csv_datetime_columns(
     column_map: &HashMap<String, String>,
 ) -> Result<(Option<String>, Option<String>), CoreError> {
     let headers = read_csv_headers(csv_path)?;
-    let elapsed_idx = resolve_from_map(column_map, &headers, "time")?
-        .or_else(|| find_column_index(&headers, &ELAPSED_TIME_CANDIDATES));
-    let date_idx = resolve_from_map(column_map, &headers, "date")?
-        .or_else(|| find_column_index(&headers, &["date", "datum", "sample date"]));
-    let clock_idx = resolve_from_map(column_map, &headers, "clock")?
-        .or_else(|| find_column_index_excluding(&headers, &["time", "zeit", "clock time", "clock"], elapsed_idx));
+    let (date_idx, clock_idx) = datetime_column_indices(&headers, column_map)?;
     Ok((
         date_idx.map(|i| headers[i].clone()),
         clock_idx.map(|i| headers[i].clone()),
     ))
+}
+
+fn datetime_column_indices(
+    headers: &[String],
+    column_map: &HashMap<String, String>,
+) -> Result<(Option<usize>, Option<usize>), CoreError> {
+    let elapsed_idx =
+        resolve_from_map(column_map, headers, "time")?.or_else(|| find_column_index(headers, &ELAPSED_TIME_CANDIDATES));
+    let date_idx = resolve_from_map(column_map, headers, "date")?
+        .or_else(|| find_column_index(headers, &["date", "datum", "sample date"]));
+    let clock_idx = resolve_from_map(column_map, headers, "clock")?
+        .or_else(|| find_column_index_excluding(headers, &["time", "zeit", "clock time", "clock"], elapsed_idx));
+    Ok((date_idx, clock_idx))
+}
+
+/// When the dive started by the dive computer's clock (local time), or `None`
+/// if the CSV doesn't say or says it in an unknown format. Meant for telling
+/// several dives apart, so not knowing is fine and never an error.
+pub fn dive_start_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>) -> Option<NaiveDateTime> {
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(strip_bom(bytes));
+    let headers = reader.headers().ok()?.iter().map(normalize_header).collect::<Vec<_>>();
+    let (date_idx, clock_idx) = datetime_column_indices(&headers, column_map).ok()?;
+    let record = reader.records().next()?.ok()?;
+    let cell = |idx: Option<usize>| record.get(idx?).map(|v| v.trim().trim_matches('"'));
+    let text = format!("{} {}", cell(date_idx)?, cell(clock_idx)?);
+    [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M",
+    ]
+    .iter()
+    .find_map(|format| NaiveDateTime::parse_from_str(&text, format).ok())
 }
 
 /// Reads the first data row's values for the given column names (by
@@ -297,8 +327,16 @@ fn resolve_from_map(
 }
 
 pub fn load_samples(csv_path: &Path, column_map: &HashMap<String, String>) -> Result<Vec<DiveSample>, CoreError> {
-    let bytes = fs::read(csv_path)?;
-    let bytes = strip_bom(&bytes);
+    load_samples_from_bytes(&fs::read(csv_path)?, column_map)
+}
+
+/// `load_samples` for a CSV that is already in memory: a browser hands over
+/// a picked file's contents, never a path.
+pub fn load_samples_from_bytes(
+    bytes: &[u8],
+    column_map: &HashMap<String, String>,
+) -> Result<Vec<DiveSample>, CoreError> {
+    let bytes = strip_bom(bytes);
     let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(bytes);
     let headers = reader.headers()?.iter().map(normalize_header).collect::<Vec<_>>();
     if headers.is_empty() {
@@ -355,6 +393,17 @@ pub fn load_samples(csv_path: &Path, column_map: &HashMap<String, String>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dive_start_is_read_from_the_clock_columns_not_the_elapsed_one() {
+        let start = |csv: &str| dive_start_from_bytes(csv.as_bytes(), &HashMap::new()).map(|t| t.to_string());
+        assert_eq!(
+            start("date,time,sample time (min),depth\n2026-09-06,12:37:01,0:02,1.6\n").as_deref(),
+            Some("2026-09-06 12:37:01")
+        );
+        assert_eq!(start("sample time (min),depth\n0:02,1.6\n"), None);
+        assert_eq!(start("date,time,sample time,depth\nyesterday,noon,0:02,1\n"), None);
+    }
 
     fn dive_csv_path() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

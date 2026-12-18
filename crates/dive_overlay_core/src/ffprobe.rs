@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Offset, Utc};
 use serde::Deserialize;
 
+use crate::clip_clock::{RecordingStart, Timecode};
+use crate::dives::ClipPlacement;
 use crate::error::CoreError;
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +110,34 @@ pub struct VideoInfo {
     /// clips with and without audio cannot be joined by a stream copy, and
     /// the re-encode path has to synthesize silence for the silent ones.
     pub has_audio: bool,
+}
+
+impl VideoInfo {
+    /// The clip's clocks in the form the placement logic works with. Turns
+    /// the timecode label ffprobe prints back into the frame count it came
+    /// from; `timecode_rate` carries what the label lost.
+    pub fn recording_start(&self) -> RecordingStart {
+        let nominal_fps = self.fps.round().max(1.0);
+        RecordingStart {
+            creation_sec: self.creation_time.map(|t| t.timestamp_millis() as f64 / 1000.0),
+            timecode: self.timecode_sec.and_then(|label| {
+                Timecode::new((label * nominal_fps).round() as u32, self.timecode_rate / nominal_fps)
+            }),
+        }
+    }
+
+    /// A placement for a clip the user hasn't decided anything about yet.
+    pub fn new_placement(&self) -> ClipPlacement {
+        let fallback_utc_offset_sec = self
+            .creation_time
+            .map_or(0, |t| t.with_timezone(&Local).offset().fix().local_minus_utc());
+        ClipPlacement {
+            recording: self.recording_start(),
+            duration_sec: self.duration_sec.unwrap_or(0.0),
+            fallback_utc_offset_sec: fallback_utc_offset_sec as f64,
+            ..Default::default()
+        }
+    }
 }
 
 /// Fails fast with a clear message if ffmpeg/ffprobe aren't on PATH, instead

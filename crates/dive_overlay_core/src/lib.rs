@@ -1,4 +1,6 @@
+pub mod clip_clock;
 pub mod csv_data;
+pub mod dives;
 pub mod error;
 pub mod ffprobe;
 pub mod lookup;
