@@ -20,6 +20,7 @@ use dive_overlay_core::overlay::{
 };
 use dive_overlay_core::pipeline::{
     extract_frame_at, Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality, OUTPUT_RESOLUTIONS,
+    QUALITIES,
 };
 use dive_overlay_core::units::UNIT_SYSTEMS;
 use dive_overlay_core::RgbImage;
@@ -186,6 +187,7 @@ struct App {
     fields: String,
     codec: String,
     preset: String,
+    quality: Quality,
     hw_accel: bool,
     column_map: String,
     resolution: OutputResolution,
@@ -222,6 +224,7 @@ impl Default for App {
             fields: "time,depth,temp,pressure,hr".to_string(),
             codec: "auto".to_string(),
             preset: "veryfast".to_string(),
+            quality: Quality::default(),
             hw_accel: true,
             column_map: String::new(),
             resolution: OutputResolution::Original,
@@ -444,6 +447,16 @@ impl App {
                     .show_ui(ui, |ui| {
                         for opt in ["auto", "avc1", "H264", "hevc", "mp4v", "XVID", "MJPG"] {
                             ui.selectable_value(&mut self.codec, opt.to_string(), opt);
+                        }
+                    });
+
+                ui.label("Quality:");
+                let level = QUALITIES.iter().find(|(_, quality, _)| *quality == self.quality);
+                egui::ComboBox::from_id_salt("quality")
+                    .selected_text(level.map_or(self.quality.name(), |(_, _, label)| label.to_string()))
+                    .show_ui(ui, |ui| {
+                        for (_, quality, label) in QUALITIES {
+                            ui.selectable_value(&mut self.quality, quality, label);
                         }
                     });
 
@@ -1414,7 +1427,7 @@ impl App {
                 fields,
                 codec,
                 preset,
-                quality: Quality::Standard,
+                quality: self.quality,
                 hw_accel: self.hw_accel,
                 graph: self.show_graph.then_some(self.graph_style),
                 resolution: self.resolution,

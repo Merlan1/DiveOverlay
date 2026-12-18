@@ -179,6 +179,8 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--merge-output dive_full.mp4` | Combine every clip into this one dive video, see above |
 | `--codec auto\|avc1\|H264\|hevc\|H265\|mp4v\|XVID\|MJPG` | Video codec (overlay mode only); `auto`/`H264`/`avc1` → `libx264`, `hevc`/`H265` → `libx265` |
 | `--preset ultrafast…placebo` | H264/H265 encoder preset (speed vs. compression), default `veryfast` |
+| `--quality small\|standard\|high\|best` | Picture quality against file size, or a number from 10 (best) to 40 on x264's CRF scale. Other encoders get the closest setting of their own |
+| `--resolution original\|4k\|1080p\|720p` | Scales the output down to fit that size, never up (overlay mode only) |
 | `--hw-accel` | Hardware encoding (Intel Quick Sync, NVIDIA NVENC, or AMD AMF) for H264/H265, falling back to software automatically; the actual encoder used is printed/shown |
 | `--show-graph` | Small depth-profile graph (overlay mode only) |
 | `--graph-style so-far\|dot\|playhead` | `so-far` (default) draws the profile up to the current moment; `dot` and `playhead` show the whole dive from the start and mark the current position with a dot or a vertical line. Implies `--show-graph` |
