@@ -63,6 +63,8 @@ Add your dive logs and clips (drag them onto the window, or use **Add folder...*
 
 Your settings are kept for the next start; **Reset settings** brings back the defaults.
 
+**Save project...** keeps the logs, clips, sync points and settings in a `.diveoverlay` file; open it again with **Open project...** or by dropping it onto the window. Files in the same folder are stored relative to it, so you can move the folder. The CLI renders the same file, see below.
+
 **Several dives at once:** add a whole day's CSVs and clips together. Each clip is assigned to the dive it was filmed on by comparing the camera's clock with the CSV's date and time columns (within 2 minutes; once a clip is synced, the difference between the two clocks is corrected for); change it in the clip table's **Dive** column if needed. Clips that match no dive, or several overlapping ones, are listed above the table for you to assign. Clips without a dive or a sync point are skipped, and the log says so. A CSV may hold several dives: they are told apart by dive number or start time and listed separately, and their combined videos are named after the dive number (`day_all_49.mp4`). It must contain the dives' samples (their profiles); one-line dive summaries are rejected.
 
 **Test export** renders a few seconds of the selected clip with the current settings, as `<output>_test.mp4`.
@@ -104,6 +106,14 @@ cargo run --release --bin dive_overlay_cli -- \
 - If a clip can't be processed, the run goes on with the next one and the exit code is 1 at the end. When clips are being combined, only that dive's video is left out.
 
 Several `--csv`, or one that holds several dives, work without `--folder` too: list the clips with `--clip`.
+
+### CLI — a project from the GUI
+
+```bash
+cargo run --release --bin dive_overlay_cli -- --project D:/Dives/lake-day.diveoverlay
+```
+
+Everything comes from the project; only `--dry-run` and `--test` can be added. Handy for setting up several days in the GUI and rendering them overnight.
 
 ### CLI — single clip
 
@@ -176,6 +186,7 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--csv dive.csv` (or `--log`) | Dive log (CSV, UDDF or Subsurface); repeatable, optional with `--folder` |
 | `--dive 49` | Of logs that hold several dives, only use this one; repeatable |
 | `--folder DIR` | Process every video in a folder, see above |
+| `--project FILE` | Render a project saved in the GUI, see above |
 | `--dry-run` | Only show what would be done |
 | `--output out.mp4` | Custom output filename |
 | `--fields time,depth,temp,pressure,hr` | Which values are displayed |

@@ -21,6 +21,7 @@ use dive_overlay_core::overlay::{build_overlay_lines, draw, Graph, OverlayCache,
 use dive_overlay_core::pipeline::{
     extract_frame_at, Excerpt, OutputMode, ProcessingOptions, CODECS, OUTPUT_RESOLUTIONS, PRESETS, QUALITIES,
 };
+use dive_overlay_core::project::{Project, ProjectClip, ProjectLog, PROJECT_EXTENSION};
 use dive_overlay_core::settings::Settings;
 use dive_overlay_core::units::UNIT_SYSTEMS;
 use dive_overlay_core::RgbImage;
@@ -189,6 +190,7 @@ struct App {
     logs: Vec<LogEntry>,
     settings: Settings,
     merge_output: String,
+    project_file: Option<PathBuf>,
     test_excerpt: Excerpt,
     entries: Vec<ClipEntry>,
     selected: Option<usize>,
@@ -214,6 +216,7 @@ impl Default for App {
             logs: Vec::new(),
             settings: Settings::default(),
             merge_output: String::new(),
+            project_file: None,
             test_excerpt: Excerpt {
                 start_sec: 0.0,
                 duration_sec: Excerpt::DEFAULT_DURATION_SEC,
@@ -367,6 +370,28 @@ impl App {
             {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                     self.add_folder(&folder);
+                }
+            }
+            if ui.button("Open project...").clicked() {
+                let dialog = rfd::FileDialog::new().add_filter("Project", &[PROJECT_EXTENSION]);
+                if let Some(file) = dialog.pick_file() {
+                    self.open_project(&file);
+                }
+            }
+            let button = ui.button("Save project...");
+            if button
+                .on_hover_text("Keeps the logs, clips, sync points and settings in a file")
+                .clicked()
+            {
+                let mut dialog = rfd::FileDialog::new().add_filter("Project", &[PROJECT_EXTENSION]);
+                if let Some(file) = &self.project_file {
+                    dialog = dialog.set_file_name(file_label(file));
+                    if let Some(folder) = file.parent() {
+                        dialog = dialog.set_directory(folder);
+                    }
+                }
+                if let Some(file) = dialog.save_file() {
+                    self.save_project(&file);
                 }
             }
             let button = ui.add_enabled(
@@ -601,9 +626,88 @@ impl App {
         self.add_clips(videos);
     }
 
+    fn save_project(&mut self, file: &Path) {
+        let project = Project {
+            settings: self.settings.clone(),
+            merge_output: Some(self.merge_output.trim())
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            logs: self
+                .logs
+                .iter()
+                .map(|log| ProjectLog {
+                    path: log.path.clone(),
+                    label: log.label.clone(),
+                })
+                .collect(),
+            clips: self
+                .entries
+                .iter()
+                .map(|clip| ProjectClip {
+                    video_path: clip.video_path.clone(),
+                    output_path: clip.output_path.clone(),
+                    video_sync_sec: clip.video_sync_sec,
+                    dive_time: Some(clip.csv_sync_mmss.clone()).filter(|time| !time.is_empty()),
+                    dive: clip.placement.dive_fixed.then_some(clip.placement.dive),
+                })
+                .collect(),
+        };
+        match project.save(file) {
+            Ok(()) => {
+                self.log_lines.push(format!("Project saved: {}", file.display()));
+                self.project_file = Some(file.to_path_buf());
+            }
+            Err(e) => self
+                .log_lines
+                .push(format!("Error: couldn't save {}: {e}", file.display())),
+        }
+    }
+
+    /// Replaces everything that's loaded with the project.
+    fn open_project(&mut self, file: &Path) {
+        let (project, notes) = match Project::load(file) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                self.log_lines.push(format!("Error: {e}"));
+                return;
+            }
+        };
+        let (logs, clips) = project.open();
+        self.log_lines.push(format!("Project opened: {}", file.display()));
+        self.log_lines.extend(notes);
+        self.logs = logs;
+        self.entries = project
+            .clips
+            .into_iter()
+            .zip(clips)
+            .map(|(saved, clip)| ClipEntry {
+                video_path: saved.video_path,
+                video_sync_sec: saved.video_sync_sec,
+                csv_sync_mmss: saved.dive_time.unwrap_or_default(),
+                output_path: saved.output_path,
+                placement: clip.placement,
+            })
+            .collect();
+        self.settings = project.settings;
+        self.merge_output = project
+            .merge_output
+            .map_or(String::new(), |path| path.display().to_string());
+        self.project_file = Some(file.to_path_buf());
+        // All of these refer to clips that are gone.
+        (self.selected, self.dialog, self.preview) = (None, None, None);
+        self.update_clips();
+    }
+
     /// Sorts files dropped onto the window by what they are.
     fn add_dropped(&mut self, paths: Vec<PathBuf>) {
         let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
+        let (projects, files): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|path| has_extension(path, &[PROJECT_EXTENSION]));
+        // First, as it replaces what's there.
+        if let Some(project) = projects.last() {
+            self.open_project(project);
+        }
         let (logs, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|path| has_extension(path, &LOG_EXTENSIONS));
         let (videos, others): (Vec<_>, Vec<_>) = files
             .into_iter()
@@ -1701,6 +1805,44 @@ mod tests {
             app.restore_settings(unusable);
             assert_eq!(app.settings, Settings::default());
         }
+    }
+
+    #[test]
+    fn a_project_brings_everything_back() {
+        let dir = make_test_dir("project");
+        let csv_path = dir.join("dive.csv");
+        std::fs::write(&csv_path, "sample time (min),sample depth (m)\n0:00,1.0\n1:00,2.0\n").unwrap();
+        let a = synth_clip(&dir, "a.mp4", 1, 5);
+        let b = synth_clip(&dir, "b.mp4", 1, 5);
+        let mut app = app_with(&csv_path, &[(&a, "0:10"), (&b, "")]);
+        app.entries[0].video_sync_sec = 0.5;
+        app.choose_dive(1, None);
+        app.update_clips();
+        app.settings.options.interpolate = true;
+        app.merge_output = dir.join("all.mp4").display().to_string();
+        let file = dir.join("day.diveoverlay");
+        app.save_project(&file);
+
+        let mut other = App::default();
+        other.add_dropped(vec![file.clone()]);
+        assert_eq!(other.settings, app.settings);
+        assert_eq!(other.merge_output, app.merge_output);
+        assert_eq!(other.logs.len(), 1);
+        for (read, saved) in other.entries.iter().zip(&app.entries) {
+            assert_eq!(read.video_path, saved.video_path);
+            assert_eq!(read.output_path, saved.output_path);
+            assert_eq!(read.csv_sync_mmss, saved.csv_sync_mmss);
+            assert_eq!(read.video_sync_sec, saved.video_sync_sec);
+            assert_eq!(read.placement, saved.placement);
+        }
+        assert_eq!(other.entries[0].placement.sync.unwrap().dive_start_sec, 9.5);
+        assert_eq!(other.entries[1].placement.dive, None, "the user said none");
+
+        std::fs::remove_file(&b).unwrap();
+        other.open_project(&file);
+        let missing = |line: &String| line.contains("video not found") && line.contains("b.mp4");
+        assert!(other.log_lines.iter().any(missing), "{:?}", other.log_lines);
+        assert_eq!(other.entries.len(), 2);
     }
 
     #[test]

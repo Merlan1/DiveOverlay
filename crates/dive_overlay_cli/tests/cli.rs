@@ -401,3 +401,32 @@ fn a_test_run_renders_an_excerpt_to_its_own_file() {
     );
     assert_eq!(std::fs::read_to_string(&output).unwrap(), "the real one");
 }
+
+#[test]
+fn renders_a_project_with_its_own_settings() {
+    let dir = make_dir("project");
+    synth_clip(&dir, "input.mp4", 2, 10);
+    write_csv(&dir);
+    let project = dir.join("day.diveoverlay");
+    let content = r#"{"format": "dive-overlay-project", "version": 1,
+        "settings": {"mode": "subtitles", "units": "imperial", "fields": ["depth"]},
+        "logs": [{"file": "dive.csv"}],
+        "clips": [{"video": "input.mp4", "output": "out/result.mp4", "video_sync_sec": 1, "dive_time": "0:02"}]}"#;
+    std::fs::write(&project, content).unwrap();
+
+    let (ok, stdout, stderr) = run(&[], &[("--project", &project)]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("input.mp4 -> starts at dive time 00:01"), "{stdout}");
+    let srt = std::fs::read_to_string(dir.join("out/result.srt")).unwrap();
+    // Two and three metres.
+    assert!(
+        srt.contains("\nDepth: 7 ft\n") && srt.contains("\nDepth: 10 ft\n"),
+        "{srt}"
+    );
+
+    let (ok, _, stderr) = run(&["--codec", "hevc"], &[("--project", &project)]);
+    assert!(!ok && stderr.contains("cannot be used with"), "{stderr}");
+    std::fs::remove_file(dir.join("input.mp4")).unwrap();
+    let (ok, _, stderr) = run(&[], &[("--project", &project)]);
+    assert!(!ok && stderr.contains("Video not found"), "{stderr}");
+}

@@ -19,6 +19,7 @@ use dive_overlay_core::ffprobe::ensure_ffmpeg_available;
 use dive_overlay_core::layout::{Element, Layout, Position, POSITIONS};
 use dive_overlay_core::overlay::{GraphStyle, Look};
 use dive_overlay_core::pipeline::{Codec, Excerpt, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality};
+use dive_overlay_core::project::Project;
 use dive_overlay_core::settings::percent_to_factor;
 use dive_overlay_core::sync::{compute_auto_sync, derive_output_path, parse_clip_spec, AutoSyncParams};
 use dive_overlay_core::units::UnitSystem;
@@ -32,8 +33,15 @@ struct Args {
     /// used multiple times, and a file may hold several dives; each clip is
     /// then assigned to its dive by the clocks.
     /// Optional with --folder, which otherwise uses every log in the folder
-    #[arg(long, visible_alias = "log", required_unless_present = "folder")]
+    #[arg(long, visible_alias = "log", required_unless_present_any = ["folder", "project"])]
     csv: Vec<PathBuf>,
+
+    /// Renders a project saved in the GUI, with the settings in it. Only
+    /// --dry-run and --test can be added
+    #[arg(long, value_name = "FILE", conflicts_with_all = [
+        "csv", "dive", "folder", "video", "output", "video_sync_sec", "csv_sync_mmss", "fields", "column_map", "units", "codec", "preset", "quality", "hw_accel", "resolution", "show_graph", "info_position", "info_size", "info_opacity", "graph_position", "graph_size", "graph_opacity", "graph_style", "interpolate", "mode", "auto_sync", "base_clip", "clip", "merge_output"
+    ])]
+    project: Option<PathBuf>,
 
     /// Of logs that hold several dives, only use this one: its number, or its
     /// start time ("2026-09-06 13-50") if it has none. Can be used multiple times
@@ -333,7 +341,12 @@ fn plan_several_dives(args: &Args, synced: Vec<ClipJob>) -> Result<Vec<DiveRun>>
 
     place(&logs, &mut clips);
     let merge_output = args.merge_output.as_ref().map(|path| path.with_extension("mp4"));
-    let (runs, lines) = plan_runs(&logs, &clips, merge_output.as_deref());
+    plan_placed(&logs, &clips, merge_output.as_deref())
+}
+
+/// Groups the clips by dive, saying where each one went.
+fn plan_placed(logs: &[LogEntry], clips: &[BatchClip], merge_output: Option<&Path>) -> Result<Vec<DiveRun>> {
+    let (runs, lines) = plan_runs(logs, clips, merge_output);
     for line in lines {
         print_line(&line);
     }
@@ -505,7 +518,62 @@ fn print_dry_run(runs: &[DiveRun]) {
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure_ffmpeg_available()?;
+    if args.test.is_some_and(|duration| duration <= 0.0) || args.test_start < 0.0 {
+        bail!("--test and --test-start must be positive numbers of seconds");
+    }
 
+    let (mut runs, mut options) = match &args.project {
+        Some(file) => plan_project(file)?,
+        None => plan_from_flags(&args)?,
+    };
+    if let Some(duration_sec) = args.test {
+        options.excerpt = Some(Excerpt {
+            start_sec: args.test_start,
+            duration_sec,
+        });
+        runs = test_run(runs, None).into_iter().collect();
+    }
+
+    if args.dry_run {
+        print_dry_run(&runs);
+        return Ok(());
+    }
+
+    let mut printer = ProgressPrinter::default();
+    let result = process_runs(runs, &options, &Arc::new(AtomicBool::new(false)), |event| {
+        printer.show(event)
+    });
+    if printer.mid_line {
+        println!();
+    }
+    result.map(|_| ()).map_err(|e| anyhow!("Processing failed: {e}"))
+}
+
+/// A project knows everything the flags would say.
+fn plan_project(file: &Path) -> Result<(Vec<DiveRun>, ProcessingOptions)> {
+    let (project, notes) = Project::load(file)?;
+    for note in &notes {
+        print_line(note);
+    }
+    if let Some(clip) = project.clips.iter().find(|clip| !clip.video_path.exists()) {
+        bail!("Video not found: {}", clip.video_path.display());
+    }
+    let (logs, clips) = project.open();
+    for log in &logs {
+        if let Err(e) = &log.log {
+            print_line(&format!("Warning: left out {}: {e}", log.name()));
+        }
+    }
+    let merge_output = match &project.merge_output {
+        _ if !project.settings.merge => None,
+        Some(path) => Some(path.with_extension("mp4")),
+        None => bail!("The project combines the clips but doesn't say where to. Set it in the GUI and save again"),
+    };
+    let runs = plan_placed(&logs, &clips, merge_output.as_deref())?;
+    Ok((runs, project.settings.options))
+}
+
+fn plan_from_flags(args: &Args) -> Result<(Vec<DiveRun>, ProcessingOptions)> {
     for csv in &args.csv {
         if !csv.exists() {
             bail!("CSV not found: {}", csv.display());
@@ -516,10 +584,10 @@ fn main() -> Result<()> {
     let column_map = parse_column_map(&args.column_map)?;
     let mut jobs = match (&args.folder, args.clip.is_empty()) {
         (Some(_), true) => Vec::new(),
-        _ => build_jobs(&args)?,
+        _ => build_jobs(args)?,
     };
     for job in &mut jobs {
-        let resolved = resolve_in_folder(&args, &job.video_path);
+        let resolved = resolve_in_folder(args, &job.video_path);
         // An output derived from the video's path has to move along with it.
         if job.output_path == derive_output_path(&job.video_path, None) {
             job.output_path = derive_output_path(&resolved, None);
@@ -582,13 +650,10 @@ fn main() -> Result<()> {
         interpolate: args.interpolate,
         look: Look {
             units,
-            layout: parse_layout(&args)?,
+            layout: parse_layout(args)?,
         },
         resolution,
-        excerpt: args.test.map(|duration_sec| Excerpt {
-            start_sec: args.test_start,
-            duration_sec,
-        }),
+        excerpt: None,
     };
 
     let single = match (&args.folder, args.csv.as_slice()) {
@@ -607,10 +672,7 @@ fn main() -> Result<()> {
         },
         _ => None,
     };
-    if args.test.is_some_and(|duration| duration <= 0.0) || args.test_start < 0.0 {
-        bail!("--test and --test-start must be positive numbers of seconds");
-    }
-    let mut runs = match single {
+    let runs = match single {
         Some((csv, samples)) => {
             let log = DiveLog {
                 label: None,
@@ -618,26 +680,10 @@ fn main() -> Result<()> {
                 samples,
                 start_local_sec: None,
             };
-            plan_single_dive(&args, csv, log, jobs)?
+            plan_single_dive(args, csv, log, jobs)?
         }
-        None => plan_several_dives(&args, jobs)?,
+        None => plan_several_dives(args, jobs)?,
     };
 
-    if args.test.is_some() {
-        runs = test_run(runs, None).into_iter().collect();
-    }
-
-    if args.dry_run {
-        print_dry_run(&runs);
-        return Ok(());
-    }
-
-    let mut printer = ProgressPrinter::default();
-    let result = process_runs(runs, &options, &Arc::new(AtomicBool::new(false)), |event| {
-        printer.show(event)
-    });
-    if printer.mid_line {
-        println!();
-    }
-    result.map(|_| ()).map_err(|e| anyhow!("Processing failed: {e}"))
+    Ok((runs, options))
 }
