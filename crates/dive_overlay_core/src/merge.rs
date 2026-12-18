@@ -15,6 +15,7 @@
 //! an honest rendering of footage that genuinely does not exist.
 
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
@@ -77,9 +78,10 @@ pub fn plan_merge(jobs: &mut [ClipJob], merge_output: &Path) -> Result<MergePlan
     let parts_dir = merge_output.with_file_name(format!("{stem}_parts"));
     std::fs::create_dir_all(&parts_dir)?;
 
+    let extension = merge_output.extension().unwrap_or(OsStr::new("mp4")).to_string_lossy();
     let mut part_paths = Vec::with_capacity(jobs.len());
     for (i, job) in jobs.iter_mut().enumerate() {
-        let path = parts_dir.join(format!("part_{i:03}.mp4"));
+        let path = parts_dir.join(format!("part_{i:03}.{extension}"));
         job.output_path = path.clone();
         part_paths.push(path);
     }
@@ -216,6 +218,13 @@ pub fn merge_clips(
         ));
     }
 
+    if mode == OutputMode::Transparent && !uniform {
+        return Err(CoreError::Other(
+            "Cannot merge these overlays: their clips differ in resolution or frame rate. Export them separately."
+                .to_string(),
+        ));
+    }
+
     if uniform {
         let list_path = output.with_extension("concat.txt");
         write_concat_list(inputs, &list_path)?;
@@ -228,7 +237,8 @@ pub fn merge_clips(
             // a hardware and a software encoded part, say). Re-encoding
             // always works, so prefer that over failing the whole run.
             Err(copy_err) => {
-                if mode == OutputMode::Subtitles {
+                // It would lose the transparency, too.
+                if mode != OutputMode::Overlay {
                     return Err(copy_err);
                 }
                 eprintln!("[merge] stream copy failed, re-encoding instead: {copy_err}");

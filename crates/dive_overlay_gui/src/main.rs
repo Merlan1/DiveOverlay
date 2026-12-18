@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use dive_overlay_core::batch::{
-    file_label, format_remaining, has_extension, plan_runs, probe_clips, process_runs, scan_folder, test_run,
-    BatchClip, BatchEvent, DiveRun, FolderContents, LogEntry, VIDEO_EXTENSIONS,
+    file_label, format_remaining, has_extension, plan_runs, probe_clips, process_runs, scan_folder, set_extension,
+    test_run, BatchClip, BatchEvent, DiveRun, FolderContents, LogEntry, VIDEO_EXTENSIONS,
 };
 use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds,
@@ -19,7 +19,8 @@ use dive_overlay_core::layout::{Area, Corner, Element, Layout, Position, SnapLin
 use dive_overlay_core::model::FIELDS;
 use dive_overlay_core::overlay::{build_overlay_lines, Graph, OverlayCache, GRAPH_STYLES};
 use dive_overlay_core::pipeline::{
-    extract_frame_at, Excerpt, OutputMode, ProcessingOptions, CODECS, OUTPUT_RESOLUTIONS, PRESETS, QUALITIES,
+    extract_frame_at, Excerpt, OutputMode, ProcessingOptions, CODECS, OUTPUT_MODES, OUTPUT_RESOLUTIONS, PRESETS,
+    QUALITIES,
 };
 use dive_overlay_core::project::{Project, ProjectClip, ProjectLog, PROJECT_EXTENSION};
 use dive_overlay_core::settings::{layout_from_json, layout_to_json, Settings};
@@ -494,22 +495,20 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Mode:");
             egui::ComboBox::from_id_salt("mode")
-                .selected_text(match options.mode {
-                    OutputMode::Overlay => "Overlay (burned-in)",
-                    OutputMode::Subtitles => "Subtitles (toggle on/off)",
-                })
+                .selected_text(options.mode.label())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut options.mode, OutputMode::Overlay, "Overlay (burned-in)");
-                    ui.selectable_value(&mut options.mode, OutputMode::Subtitles, "Subtitles (toggle on/off)");
+                    for mode in OUTPUT_MODES {
+                        ui.selectable_value(&mut options.mode, mode, mode.label());
+                    }
                 });
 
-            ui.add_enabled_ui(options.mode == OutputMode::Overlay, |ui| {
+            ui.add_enabled_ui(options.mode != OutputMode::Subtitles, |ui| {
                 let mut show_graph = options.graph.is_some();
                 if ui.checkbox(&mut show_graph, "Show depth profile").changed() {
                     options.graph = show_graph.then_some(self.settings.graph_style);
                 }
             });
-            ui.add_enabled_ui(options.mode == OutputMode::Overlay && options.graph.is_some(), |ui| {
+            ui.add_enabled_ui(options.mode != OutputMode::Subtitles && options.graph.is_some(), |ui| {
                 egui::ComboBox::from_id_salt("graph_style_combo")
                     .selected_text(self.settings.graph_style.label())
                     .show_ui(ui, |ui| {
@@ -521,6 +520,7 @@ impl App {
             });
         });
         let subtitle_mode = options.mode == OutputMode::Subtitles;
+        let picks_codec = options.mode == OutputMode::Overlay;
         let layout = &mut options.look.layout;
         let shows_graph = options.graph.is_some();
         ui.horizontal(|ui| {
@@ -546,11 +546,11 @@ impl App {
             })
             .response
             .on_hover_text(
-                "Downscales the output. Footage already at or below the chosen size is left                  untouched, and the aspect ratio is always preserved. Smaller frames encode                  much faster, and can bring a hardware encoder into range that the original                  resolution was too large for.",
+                "Downscales the output. Footage already at or below the chosen size is left untouched, and the aspect ratio is always preserved. Smaller frames encode much faster, and can bring a hardware encoder into range that the original resolution was too large for.",
             );
         });
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!subtitle_mode, |ui| {
+            ui.add_enabled_ui(picks_codec, |ui| {
                 ui.label("Codec:");
                 egui::ComboBox::from_id_salt("codec")
                     .selected_text(options.codec.label())
@@ -584,7 +584,7 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!subtitle_mode, |ui| {
+            ui.add_enabled_ui(picks_codec, |ui| {
                 let hw_applies = options.codec.supports_preset();
                 ui.add_enabled_ui(hw_applies, |ui| {
                     ui.checkbox(&mut options.hw_accel, "Hardware acceleration (if available)");
@@ -593,6 +593,9 @@ impl App {
         });
         if subtitle_mode {
             ui.label("Note: subtitle mode copies video/audio losslessly and additionally writes a .srt file next to the output.");
+        }
+        if options.mode == OutputMode::Transparent {
+            ui.label("Note: writes only the overlay, as a ProRes 4444 .mov file with a transparent background and no sound. Put it on a track above the clip in your editing program.");
         }
         if !self.encoder_info.is_empty() {
             ui.label(format!("Encoder: {}", self.encoder_info));
@@ -1036,6 +1039,7 @@ impl App {
             .entries
             .iter()
             .map(|e| {
+                let extension = self.settings.options.mode.extension();
                 let (place, outside) = self.describe_clip(e);
                 Row {
                     name: file_label(&e.video_path),
@@ -1047,7 +1051,7 @@ impl App {
                     } else {
                         format!("{} at {:.2} s", e.csv_sync_mmss, e.video_sync_sec)
                     },
-                    output: e.output_path.display().to_string(),
+                    output: e.output_path.with_extension(extension).display().to_string(),
                 }
             })
             .collect();
@@ -1430,7 +1434,7 @@ impl App {
             return;
         };
         let options = &mut self.settings.options;
-        let editable = options.mode == OutputMode::Overlay;
+        let editable = options.mode != OutputMode::Subtitles;
         if editable {
             ui_layout_controls(ui, &mut options.look.layout, &mut preview.selected, &mut self.presets);
         } else {
@@ -1677,6 +1681,7 @@ impl App {
             return;
         }
 
+        set_extension(&mut dives, self.settings.options.mode);
         let config = WorkerConfig {
             dives,
             options: ProcessingOptions {

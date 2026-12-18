@@ -7,8 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use clap::Parser;
 
 use dive_overlay_core::batch::{
-    file_label, format_remaining, plan_runs, probe_clips, process_runs, scan_folder, test_run, BatchClip, BatchEvent,
-    DiveRun, LogEntry,
+    file_label, format_remaining, plan_runs, probe_clips, process_runs, scan_folder, set_extension, test_run,
+    BatchClip, BatchEvent, DiveRun, LogEntry,
 };
 use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, load_samples, parse_column_map, parse_duration_to_seconds,
@@ -156,8 +156,10 @@ struct Args {
     #[arg(long)]
     interpolate: bool,
 
-    /// Output mode: overlay (burned into pixels) or subtitles (soft
-    /// subtitle track, toggleable on/off in the player, instead of overlay)
+    /// Output mode: overlay (burned into pixels), subtitles (soft
+    /// subtitle track, toggleable on/off in the player, instead of overlay) or
+    /// transparent (the overlay without the video, as ProRes 4444 in a .mov
+    /// file, for editing programs)
     #[arg(long, default_value = "overlay")]
     mode: String,
 
@@ -533,6 +535,7 @@ fn main() -> Result<()> {
         });
         runs = test_run(runs, None).into_iter().collect();
     }
+    set_extension(&mut runs, options.mode);
 
     if args.dry_run {
         print_dry_run(&runs);
@@ -598,8 +601,12 @@ fn plan_from_flags(args: &Args) -> Result<(Vec<DiveRun>, ProcessingOptions)> {
         }
     }
 
-    let mode = OutputMode::parse(&args.mode)
-        .ok_or_else(|| anyhow!("Invalid --mode value: {} (expected: overlay, subtitles)", args.mode))?;
+    let mode = OutputMode::parse(&args.mode).ok_or_else(|| {
+        anyhow!(
+            "Invalid --mode value: {} (expected: overlay, subtitles, transparent)",
+            args.mode
+        )
+    })?;
     let preset = Preset::parse(&args.preset).ok_or_else(|| {
         anyhow!(
             "Invalid --preset value: {} (expected: ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow, placebo)",

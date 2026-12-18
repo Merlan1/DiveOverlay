@@ -14,6 +14,7 @@ use crate::ffprobe::{probe_video, ColorTags, VideoInfo};
 use crate::model::{ClipJob, DiveSample, Field, DEFAULT_FIELDS};
 use crate::overlay::{build_overlay_lines, draw_yuv, Graph, GraphStyle, Look, OverlayCache};
 use crate::subtitle::build_srt;
+use crate::transparent::process_clip_transparent;
 use crate::yuv::{ColorRange, Yuv420Frame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,12 +435,17 @@ pub(crate) fn resolve_encoder(
 /// burns it into the pixels (the original behavior); `Subtitles` writes it
 /// as a soft subtitle track instead, so the video is re-muxed losslessly
 /// (`-c copy`, no decode/re-encode) and a player can toggle the info on and
-/// off after the fact.
+/// off after the fact. `Transparent` writes the overlay without the video, to
+/// be laid over it in an editing program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
     Overlay,
     Subtitles,
+    Transparent,
 }
+
+/// Every mode, in the order to offer them in.
+pub const OUTPUT_MODES: [OutputMode; 3] = [OutputMode::Overlay, OutputMode::Subtitles, OutputMode::Transparent];
 
 impl OutputMode {
     /// The name `parse` takes.
@@ -447,6 +453,24 @@ impl OutputMode {
         match self {
             OutputMode::Overlay => "overlay",
             OutputMode::Subtitles => "subtitles",
+            OutputMode::Transparent => "transparent",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputMode::Overlay => "Overlay (burned-in)",
+            OutputMode::Subtitles => "Subtitles (toggle on/off)",
+            OutputMode::Transparent => "Overlay only (transparent, for editing)",
+        }
+    }
+
+    /// What the output files of this mode end in.
+    pub fn extension(self) -> &'static str {
+        match self {
+            OutputMode::Overlay | OutputMode::Subtitles => "mp4",
+            // MP4 can't hold ProRes.
+            OutputMode::Transparent => "mov",
         }
     }
 
@@ -454,6 +478,7 @@ impl OutputMode {
         match s.trim().to_lowercase().as_str() {
             "overlay" => Some(OutputMode::Overlay),
             "subtitles" | "subtitle" => Some(OutputMode::Subtitles),
+            "transparent" => Some(OutputMode::Transparent),
             _ => None,
         }
     }
@@ -804,7 +829,7 @@ const PIPE_CHUNK: usize = 256 * 1024;
 /// Writes one raw frame to the encoder in `PIPE_CHUNK`-sized pieces,
 /// retrying a chunk that hits the transient Windows resource error above
 /// (the pool frees up as ffmpeg drains the pipe).
-fn write_frame(stdin: &mut ChildStdin, frame: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_frame(stdin: &mut ChildStdin, frame: &[u8]) -> std::io::Result<()> {
     for chunk in frame.chunks(PIPE_CHUNK) {
         let mut attempt = 0u64;
         loop {
@@ -993,6 +1018,9 @@ pub fn process_clip(
     if options.mode == OutputMode::Subtitles {
         on_encoder(&EncoderInfo::Remux);
         return process_clip_subtitles(job, samples, times, options, stop_flag, progress);
+    }
+    if options.mode == OutputMode::Transparent {
+        return process_clip_transparent(job, samples, times, options, stop_flag, progress, on_encoder);
     }
 
     if !job.video_path.exists() {

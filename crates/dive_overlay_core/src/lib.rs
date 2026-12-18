@@ -15,6 +15,7 @@ pub mod project;
 pub mod settings;
 pub mod subtitle;
 pub mod sync;
+mod transparent;
 pub mod units;
 pub mod yuv;
 

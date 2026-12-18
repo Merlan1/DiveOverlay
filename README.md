@@ -8,6 +8,7 @@ Overlays dive-computer telemetry (depth, temperature, pressure, heart rate, dive
 
 - **Overlay** (default): values burned directly into the video pixels.
 - **Subtitles**: values written as a soft subtitle track (SRT/`mov_text`), toggleable on/off in the player. Video/audio are copied losslessly (no re-encode); an `.srt` sidecar is also written.
+- **Overlay only**: the values and the depth profile on a transparent background, as a ProRes 4444 `.mov` without sound. Lay it over the clip in an editing program (DaVinci Resolve, Premiere, Final Cut): it has the clip's exact length, frame rate, timecode and recording time.
 
 ## Download
 
@@ -208,7 +209,7 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--info-opacity`, `--graph-opacity` | How solid the background is, from 0 to 100 percent |
 | `--interpolate` | Smoothly interpolates field values between samples (cubic spline) instead of carrying the last known reading forward |
 | `--test [SECONDS]`, `--test-start SECONDS` | Only render part of the first clip to check the settings, 10 seconds unless you say otherwise. Written as `<output>_test.mp4`, so the real output is never touched |
-| `--mode overlay\|subtitles` | See [Output modes](#output-modes) above |
+| `--mode overlay\|subtitles\|transparent` | See [Output modes](#output-modes) above |
 | `--auto-sync`, `--base-clip` | Automatic sync, see above |
 
 Fields for `--fields`, in the order they should appear:

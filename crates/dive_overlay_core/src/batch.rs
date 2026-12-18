@@ -18,7 +18,7 @@ use crate::ffprobe::probe_video;
 use crate::import::{is_dive_xml, LOG_EXTENSIONS};
 use crate::merge::{finish_merge, plan_merge, MergePlan};
 use crate::model::ClipJob;
-use crate::pipeline::{process_clip, ProcessingOptions};
+use crate::pipeline::{process_clip, OutputMode, ProcessingOptions};
 use crate::sync::derive_output_path;
 
 /// File extensions of the videos that can be added.
@@ -109,6 +109,7 @@ pub fn scan_folder(folder: &Path) -> Result<FolderContents, CoreError> {
         .iter()
         .map(|path| derive_output_path(path, None))
         .flat_map(|output| [test_output_path(&output), output])
+        .flat_map(|output| [output.with_extension(OutputMode::Transparent.extension()), output])
         .collect();
     let found = videos.len();
     videos.retain(|path| !outputs.contains(path));
@@ -272,6 +273,16 @@ pub fn test_run(runs: Vec<DiveRun>, video: Option<&Path>) -> Option<DiveRun> {
             ..run
         })
     })
+}
+
+/// Gives the files a run writes the extension that goes with the mode.
+pub fn set_extension(runs: &mut [DiveRun], mode: OutputMode) {
+    for run in runs {
+        let outputs = run.jobs.iter_mut().map(|job| &mut job.output_path);
+        for path in outputs.chain(&mut run.merge_output) {
+            path.set_extension(mode.extension());
+        }
+    }
 }
 
 fn test_output_path(output: &Path) -> PathBuf {
