@@ -280,3 +280,53 @@ fn without_a_synced_clip_nothing_is_rendered() {
     assert!(stderr.contains("No clip is synced"), "{stderr}");
     assert!(!dir.join("b_overlay.mp4").exists());
 }
+
+/// Audio that ends early used to take the end of the video with it. Combining
+/// must keep every frame and the color tags, both when the parts can be copied
+/// and when they have to be re-encoded.
+#[test]
+fn combined_videos_keep_every_frame_and_the_color_tags() {
+    let dir = make_dir("merge_tail");
+    let csv = write_csv(&dir);
+    let clip = |name: &str, size: &str| {
+        let path = dir.join(name);
+        let status = StdCommand::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi"])
+            .args(["-i", &format!("testsrc=size={size}:rate=30:duration=2")])
+            .args(["-f", "lavfi", "-i", "sine=duration=1"])
+            .args([
+                "-vf",
+                "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+            ])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        format!("{}|0|", path.display())
+    };
+    let (a, b, large) = (
+        clip("a.mp4", "160x120"),
+        clip("b.mp4", "160x120"),
+        clip("large.mp4", "320x240"),
+    );
+    for (name, second) in [("copied.mp4", b), ("reencoded.mp4", large)] {
+        let merged = dir.join(name);
+        let (first, second) = (format!("{a}0:00"), format!("{second}0:05"));
+        let args = ["--clip", &first, "--clip", &second];
+        let (ok, _, stderr) = run(&args, &[("--csv", &csv), ("--merge-output", &merged)]);
+        assert!(ok, "{name}: {stderr}");
+        let probe = StdCommand::new("ffprobe")
+            .args(["-v", "error", "-count_packets", "-select_streams", "v"])
+            .args([
+                "-show_entries",
+                "stream=color_space,color_transfer,color_primaries,nb_read_packets",
+            ])
+            .args(["-of", "csv=p=0"])
+            .arg(&merged)
+            .output()
+            .unwrap();
+        let found = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+        assert_eq!(found, "bt709,bt709,bt709,120", "{name}");
+    }
+}

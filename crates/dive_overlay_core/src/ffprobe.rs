@@ -23,6 +23,9 @@ struct StreamInfo {
     height: Option<u32>,
     pix_fmt: Option<String>,
     color_range: Option<String>,
+    color_space: Option<String>,
+    color_primaries: Option<String>,
+    color_transfer: Option<String>,
     r_frame_rate: Option<String>,
     avg_frame_rate: Option<String>,
     nb_frames: Option<String>,
@@ -49,6 +52,45 @@ struct FormatInfo {
     duration: Option<String>,
     #[serde(default)]
     tags: HashMap<String, String>,
+}
+
+/// How a file says its colors are to be read, by ffmpeg's names. `None` where
+/// it doesn't say.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ColorTags {
+    pub space: Option<String>,
+    pub primaries: Option<String>,
+    pub transfer: Option<String>,
+}
+
+impl ColorTags {
+    fn of(stream: &StreamInfo) -> Self {
+        // RGB footage reaches the encoder as YUV, so its tags no longer fit.
+        if stream.color_space.as_deref() == Some("gbr") {
+            return Self::default();
+        }
+        let known = |tag: &Option<String>| tag.clone().filter(|tag| tag != "unknown" && tag != "reserved");
+        Self {
+            space: known(&stream.color_space),
+            primaries: known(&stream.color_primaries),
+            transfer: known(&stream.color_transfer),
+        }
+    }
+
+    /// An ffmpeg filter that labels the frames with these tags, or `None` if
+    /// there are none. The encoder options of the same name won't do: ffmpeg
+    /// converts the picture to match `-colorspace`.
+    pub fn filter(&self) -> Option<String> {
+        let params: Vec<String> = [
+            ("colorspace", &self.space),
+            ("color_primaries", &self.primaries),
+            ("color_trc", &self.transfer),
+        ]
+        .into_iter()
+        .filter_map(|(name, tag)| Some(format!("{name}={}", tag.as_ref()?)))
+        .collect();
+        (!params.is_empty()).then(|| format!("setparams={}", params.join(":")))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +148,8 @@ pub struct VideoInfo {
     /// Read from `color_range`, falling back to the deprecated-but-still-
     /// emitted `yuvj*` pixel format names, which mean the same thing.
     pub full_range: bool,
+    /// Carried over to the exported file, or players have to guess them.
+    pub color_tags: ColorTags,
     /// Whether the file carries at least one audio stream. Merging needs it:
     /// clips with and without audio cannot be joined by a stream copy, and
     /// the re-encode path has to synthesize silence for the silent ones.
@@ -333,6 +377,7 @@ fn parse_ffprobe_json(bytes: &[u8]) -> Result<VideoInfo, CoreError> {
         height,
         rotation_deg,
         full_range,
+        color_tags: ColorTags::of(video_stream),
         fps,
         estimated_frames,
         creation_time,
@@ -390,6 +435,21 @@ mod tests {
         }
     }
     "#;
+
+    #[test]
+    fn color_tags_leave_out_what_the_file_does_not_say() {
+        let tags = |fields: &str| {
+            let json = format!(r#"{{"streams":[{{"codec_type":"video","width":64,"height":64{fields}}}]}}"#);
+            parse_ffprobe_json(json.as_bytes()).unwrap().color_tags.filter()
+        };
+        assert_eq!(tags(""), None);
+        assert_eq!(tags(r#","color_space":"unknown","color_primaries":"reserved""#), None);
+        assert_eq!(tags(r#","color_space":"gbr","color_primaries":"bt709""#), None);
+        assert_eq!(
+            tags(r#","color_space":"bt2020nc","color_transfer":"arib-std-b67""#).unwrap(),
+            "setparams=colorspace=bt2020nc:color_trc=arib-std-b67"
+        );
+    }
 
     #[test]
     fn parses_fixture_json() {

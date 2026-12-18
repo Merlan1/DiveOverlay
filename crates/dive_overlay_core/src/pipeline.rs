@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use image::RgbImage;
 
 use crate::error::CoreError;
-use crate::ffprobe::probe_video;
+use crate::ffprobe::{probe_video, ColorTags};
 use crate::model::{ClipJob, DiveSample, Field};
 use crate::overlay::{build_overlay_lines, draw_depth_graph_yuv, draw_overlay_yuv, GraphStyle, OverlayCache};
 use crate::subtitle::build_srt;
@@ -659,6 +659,20 @@ struct EncodeProcess {
     info: EncoderInfo,
 }
 
+/// Makes the audio last as long as the video, so that `-shortest` ends the
+/// file with the video: without the silence it cuts the last frames of every
+/// clip whose audio ends first, as it does on GoPros.
+///
+/// The silence ends one frame after the video. Left endless, `-shortest`
+/// sometimes lets a few packets too many through; ending with the video, it
+/// would cost the last frame again.
+fn audio_filter(duration_sec: Option<f64>, fps: f64) -> String {
+    match duration_sec {
+        Some(duration) => format!("apad,atrim=end={:.6}", duration + 1.0 / fps),
+        None => "apad".to_string(),
+    }
+}
+
 /// Spawns an ffmpeg process that reads raw planar 4:2:0 frames on stdin, muxes in
 /// the original file's audio track (mapped optionally via `1:a:0?` so
 /// audio-less clips don't fail the job), and writes the final mp4. `-y`
@@ -676,6 +690,8 @@ fn spawn_encoder(
     preset: Preset,
     hw_accel: bool,
     range: ColorRange,
+    color_tags: &ColorTags,
+    duration_sec: Option<f64>,
 ) -> Result<EncodeProcess, CoreError> {
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -707,9 +723,20 @@ fn spawn_encoder(
     .args(["-map", "0:v:0", "-map", "1:a:0?"])
     .args(["-c:v", encoder_name])
     .args(&extra_args);
+    if let Some(filter) = color_tags.filter() {
+        cmd.args(["-vf", &filter]);
+    }
     let mut child = cmd
         .args(["-pix_fmt", pix_fmt])
-        .args(["-c:a", "aac", "-b:a", "192k", "-shortest"])
+        .args([
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-af",
+            &audio_filter(duration_sec, fps),
+            "-shortest",
+        ])
         .arg(output_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -792,6 +819,8 @@ pub fn process_clip(
         options.preset,
         options.hw_accel,
         range,
+        &info.color_tags,
+        info.duration_sec,
     )?;
     on_encoder(&encoder.info);
 
@@ -1249,6 +1278,76 @@ mod tests {
             (duration - 1.9).abs() < 0.25,
             "expected ~1.9s of video, got {duration}s"
         );
+    }
+
+    /// Every frame has to come out, whichever track is longer, and the file
+    /// must say how to read its colors if (and only if) the source did.
+    #[test]
+    fn export_keeps_all_frames_and_the_color_tags() {
+        let dir = make_test_dir("tail_and_tags");
+        const TAGS: &str = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+        for (name, audio_sec, filter) in [
+            ("audio_much_shorter", Some("1"), TAGS),
+            ("audio_one_frame_shorter", Some("2.97"), "null"),
+            ("audio_longer", Some("5"), TAGS),
+            ("silent", None, TAGS),
+        ] {
+            let input = dir.join(format!("{name}.mp4"));
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-y", "-v", "error", "-f", "lavfi"])
+                .args(["-i", "testsrc=size=160x120:rate=30000/1001:duration=3"]);
+            if let Some(sec) = audio_sec {
+                cmd.args(["-f", "lavfi", "-i", &format!("sine=duration={sec}")]);
+            }
+            let status = cmd
+                .args(["-vf", filter, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(&input)
+                .status()
+                .unwrap();
+            assert!(status.success());
+
+            let job = ClipJob {
+                video_path: input.clone(),
+                output_path: dir.join(format!("{name}_out.mp4")),
+                dive_start_sec: 0.0,
+                video_start_utc: None,
+            };
+            let options = ProcessingOptions {
+                fields: vec![Field::Depth],
+                codec: Codec::Auto,
+                preset: Preset::UltraFast,
+                hw_accel: false,
+                graph: None,
+                mode: OutputMode::Overlay,
+                interpolate: false,
+                resolution: OutputResolution::Original,
+            };
+            let samples = [sample(0.0, 1.0)];
+            process_clip(
+                &job,
+                &samples,
+                &[0.0],
+                &options,
+                &Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+                |_| {},
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+
+            let (source, result) = (probe_video(&input).unwrap(), probe_video(&job.output_path).unwrap());
+            assert_eq!(result.estimated_frames, Some(90), "{name}");
+            assert_eq!(result.color_tags, source.color_tags, "{name}");
+            assert_eq!(result.color_tags.filter().is_some(), filter == TAGS, "{name}");
+            assert_eq!(result.has_audio, audio_sec.is_some(), "{name}");
+            let container = Command::new("ffprobe")
+                .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+                .arg(&job.output_path)
+                .output()
+                .unwrap();
+            let length: f64 = String::from_utf8_lossy(&container.stdout).trim().parse().unwrap();
+            // At most the spare frame and one 23 ms AAC packet too long.
+            assert!((length - 3.003).abs() < 0.06, "{name} is {length} s long");
+        }
     }
 
     #[test]
