@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use ab_glyph::{FontRef, PxScale};
 use image::{Rgb, RgbImage, Rgba, RgbaImage};
 use imageproc::drawing::{
-    draw_filled_circle_mut, draw_filled_rect_mut, draw_hollow_rect_mut, draw_line_segment_mut, draw_text_mut, text_size,
+    draw_filled_circle_mut, draw_filled_rect_mut, draw_hollow_rect_mut, draw_text_mut, text_size,
 };
 use imageproc::rect::Rect;
 
@@ -434,18 +434,40 @@ impl GraphMetrics {
     }
 }
 
-/// `draw_line_segment_mut` draws a single pixel wide. The depth profile runs
-/// left to right, so stacking the segment vertically thickens it without the
-/// stair-stepping a naive perpendicular offset would give on a near-flat line.
-fn draw_thick_line(img: &mut RgbaImage, a: (f32, f32), b: (f32, f32), color: Rgba<u8>, thickness: i32) {
-    let half = (thickness - 1) as f32 / 2.0;
-    for i in 0..thickness {
-        let dy = i as f32 - half;
-        draw_line_segment_mut(img, (a.0, a.1 + dy), (b.0, b.1 + dy), color);
+/// Draws the depth curve with smooth edges, equally wide in every direction.
+///
+/// Each pixel keeps the highest coverage any segment gives it and is blended
+/// once at the end, so the joints between segments don't come out heavier.
+fn draw_curve(img: &mut RgbaImage, points: &[(i32, i32)], grey: u8, width: f32) {
+    let (img_w, img_h) = (img.width() as i32, img.height() as i32);
+    let reach = (width / 2.0 + 1.0).ceil() as i32;
+    let mut coverage = vec![0.0f32; (img_w * img_h) as usize];
+    for pair in points.windows(2) {
+        let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+        let (dx, dy) = ((bx - ax) as f32, (by - ay) as f32);
+        let length_sq = (dx * dx + dy * dy).max(f32::EPSILON);
+        for y in (ay.min(by) - reach).max(0)..=(ay.max(by) + reach).min(img_h - 1) {
+            for x in (ax.min(bx) - reach).max(0)..=(ax.max(bx) + reach).min(img_w - 1) {
+                let (px, py) = ((x - ax) as f32, (y - ay) as f32);
+                let along = ((px * dx + py * dy) / length_sq).clamp(0.0, 1.0);
+                let distance = (px - along * dx).hypot(py - along * dy);
+                let covered = (width / 2.0 + 0.5 - distance).clamp(0.0, 1.0);
+                let slot = &mut coverage[(y * img_w + x) as usize];
+                *slot = slot.max(covered);
+            }
+        }
+    }
+    for (pixel, covered) in img.pixels_mut().zip(coverage).filter(|(_, covered)| *covered > 0.0) {
+        let below = f32::from(pixel[3]) / 255.0 * (1.0 - covered);
+        let alpha = covered + below;
+        for channel in &mut pixel.0[..3] {
+            *channel = ((f32::from(grey) * covered + f32::from(*channel) * below) / alpha).round() as u8;
+        }
+        pixel[3] = (alpha * 255.0).round() as u8;
     }
 }
 
-/// Same idea for the graph's border: nested one-pixel rectangles, inset one
+/// The graph's border: nested one-pixel rectangles, inset one
 /// step at a time, so it stays visible as the frame grows.
 fn draw_thick_hollow_rect(img: &mut RgbaImage, x: i32, y: i32, w: u32, h: u32, color: Rgba<u8>, thickness: i32) {
     for i in 0..thickness {
@@ -855,15 +877,10 @@ fn render_graph_tile(plan: &GraphPlan) -> RgbaImage {
         draw_filled_rect_mut(&mut tile, rect, MARKER);
     }
 
-    for pair in plan.points.windows(2) {
-        draw_thick_line(
-            &mut tile,
-            (pair[0].0 as f32, pair[0].1 as f32),
-            (pair[1].0 as f32, pair[1].1 as f32),
-            Rgba([DEPTH_CURVE_GREY, DEPTH_CURVE_GREY, DEPTH_CURVE_GREY, 255]),
-            plan.metrics.stroke,
-        );
-    }
+    // Half as wide again as the border: a smooth line looks thinner than a
+    // hard-edged one.
+    let curve_width = plan.metrics.stroke as f32 * 1.5;
+    draw_curve(&mut tile, &plan.points, DEPTH_CURVE_GREY, curve_width);
 
     if let Some(GraphMarker::Dot(x, y)) = plan.marker {
         // The dark rim sets it off from the curve it sits on.
@@ -1149,6 +1166,22 @@ mod tests {
             pressure_bar: None,
             heart_rate: None,
         }
+    }
+
+    /// Steep parts of the curve used to stay one pixel wide at any size.
+    #[test]
+    fn the_curve_is_equally_wide_in_every_direction_and_smooth() {
+        let mut flat = RgbaImage::new(40, 40);
+        draw_curve(&mut flat, &[(5, 20), (35, 20)], 220, 4.5);
+        let mut steep = RgbaImage::new(40, 40);
+        draw_curve(&mut steep, &[(20, 5), (20, 35)], 220, 4.5);
+
+        let across_flat: Vec<u8> = (0..40).map(|y| flat.get_pixel(20, y)[3]).collect();
+        let across_steep: Vec<u8> = (0..40).map(|x| steep.get_pixel(x, 20)[3]).collect();
+        assert_eq!(across_flat, across_steep);
+        let width: f32 = across_flat.iter().map(|&alpha| f32::from(alpha) / 255.0).sum();
+        assert!((width - 4.5).abs() < 0.1, "{width} px wide");
+        assert!(across_flat.iter().any(|&alpha| alpha > 0 && alpha < 255), "hard edges");
     }
 
     #[test]
