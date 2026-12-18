@@ -79,7 +79,7 @@ If a clip can't be processed, the log says why and the run goes on with the next
 
 ![The sync preview: the dive computer in the frame reads 0:35, the same as the CSV sync field and the overlay](screenshots/sync-preview.jpg)
 
-The same window is where you arrange the overlay: drag the info box or the depth profile to move it and its corners to resize it. It snaps to the margins and the middle (hold Alt to turn that off), the arrow keys move it in small steps, and you can save layouts under a name. What you see is what the video gets. Subtitles are placed by the video player, so there is nothing to arrange in that mode.
+**Arrange overlay...** opens an editor for the overlay on a picture from the selected clip: drag the info box or the depth profile to move it and its corners to resize it. It snaps to the margins and the middle (hold Alt to turn that off), the arrow keys move it in small steps, and you can save layouts under a name. What you see is what the video gets. Subtitles are placed by the video player, so there is nothing to arrange in that mode.
 
 With several clips:
 

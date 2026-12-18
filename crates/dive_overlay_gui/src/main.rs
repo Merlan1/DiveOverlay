@@ -162,7 +162,15 @@ impl ClipDialogState {
     }
 }
 
+/// The preview window serves for both, one at a time.
+#[derive(Clone, Copy, PartialEq)]
+enum PreviewPurpose {
+    Sync,
+    Arrange,
+}
+
 struct PreviewState {
+    purpose: PreviewPurpose,
     clip_index: usize,
     /// The picture without the overlay. That lies on top of it in separate
     /// textures, so moving it around doesn't touch the picture, which takes a
@@ -472,6 +480,7 @@ impl App {
                 self.reload_logs();
             }
         });
+        let clip_to_arrange_on = self.clip_to_arrange_on();
         let options = &mut self.settings.options;
         ui.horizontal_wrapped(|ui| {
             ui.label("Show:");
@@ -498,6 +507,7 @@ impl App {
                     }
                 });
         });
+        let mut arrange = false;
         ui.horizontal(|ui| {
             ui.label("Mode:");
             egui::ComboBox::from_id_salt("mode")
@@ -524,19 +534,21 @@ impl App {
                     });
                 options.graph = options.graph.and(Some(self.settings.graph_style));
             });
+            arrange = ui
+                .add_enabled(
+                    options.mode != OutputMode::Subtitles && clip_to_arrange_on.is_some(),
+                    egui::Button::new("Arrange overlay..."),
+                )
+                .on_hover_text("Move and resize the info box and the depth profile on a picture from your video")
+                .on_disabled_hover_text(if options.mode == OutputMode::Subtitles {
+                    "The video player decides where subtitles go"
+                } else {
+                    "Add a clip and its dive log first"
+                })
+                .clicked();
         });
         let subtitle_mode = options.mode == OutputMode::Subtitles;
         let picks_codec = options.mode == OutputMode::Overlay;
-        let layout = &mut options.look.layout;
-        let shows_graph = options.graph.is_some();
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!subtitle_mode, |ui| {
-                ui_element(ui, 0, layout);
-            });
-            ui.add_enabled_ui(!subtitle_mode && shows_graph, |ui| {
-                ui_element(ui, 1, layout);
-            });
-        });
         ui.horizontal(|ui| {
             // Subtitle mode re-muxes losslessly, so there is nothing to
             // resize -- greyed out for the same reason as codec and preset.
@@ -606,6 +618,21 @@ impl App {
         if !self.encoder_info.is_empty() {
             ui.label(format!("Encoder: {}", self.encoder_info));
         }
+        if let (true, Some(clip)) = (arrange, clip_to_arrange_on) {
+            self.render_preview(clip, PreviewPurpose::Arrange, ui.ctx());
+        }
+    }
+
+    /// The clip whose picture the overlay is arranged on: the selected one, or
+    /// the first that has a dive to show values from.
+    fn clip_to_arrange_on(&self) -> Option<usize> {
+        let has_dive = |entry: &ClipEntry| {
+            let log = entry.placement.dive.and_then(|dive| self.logs.get(dive));
+            log.is_some_and(|log| log.log.is_ok())
+        };
+        self.selected
+            .filter(|index| self.entries.get(*index).is_some_and(has_dive))
+            .or_else(|| self.entries.iter().position(has_dive))
     }
 
     fn ui_log_list(&mut self, ui: &mut egui::Ui) {
@@ -1024,7 +1051,7 @@ impl App {
             if ui.button("Sync preview").clicked() {
                 if let Some(idx) = self.selected {
                     let ctx = ui.ctx().clone();
-                    self.render_preview(idx, &ctx);
+                    self.render_preview(idx, PreviewPurpose::Sync, &ctx);
                 }
             }
         });
@@ -1252,6 +1279,18 @@ impl App {
         if self.preview.is_none() {
             return;
         }
+        if self.preview.as_ref().unwrap().purpose == PreviewPurpose::Arrange {
+            let mut open = true;
+            egui::Window::new("Arrange overlay")
+                .open(&mut open)
+                .resizable(true)
+                .default_size([900.0, 640.0])
+                .show(ctx, |ui| self.ui_preview_picture(ui));
+            if !open {
+                self.preview = None;
+            }
+            return;
+        }
         let clip_index = self.preview.as_ref().unwrap().clip_index;
         let mut scrub: Option<f64> = None;
         let mut reload = false;
@@ -1349,7 +1388,7 @@ impl App {
 
                 ui.separator();
 
-                self.ui_layout_editor(ui);
+                self.ui_preview_picture(ui);
             });
 
         if !open {
@@ -1365,7 +1404,7 @@ impl App {
             self.update_clips();
             self.refresh_preview_frame(ctx);
         } else if reload {
-            self.render_preview(clip_index, ctx);
+            self.render_preview(clip_index, PreviewPurpose::Sync, ctx);
         } else if csv_sync_edited {
             let text = self
                 .preview
@@ -1402,9 +1441,9 @@ impl App {
 
     /// Opens (or fully reloads) the preview: re-reads the logs, re-probes the
     /// clip and seeks to the current video sync point.
-    fn render_preview(&mut self, idx: usize, ctx: &egui::Context) {
+    fn render_preview(&mut self, idx: usize, purpose: PreviewPurpose, ctx: &egui::Context) {
         self.reload_logs();
-        match self.try_render_preview(idx, ctx) {
+        match self.try_render_preview(idx, purpose, ctx) {
             Ok(preview) => self.preview = Some(preview),
             Err(e) => self.log_lines.push(format!("Preview failed: {e}")),
         }
@@ -1432,18 +1471,19 @@ impl App {
         }
     }
 
-    /// The preview's picture with the overlay on top. In overlay mode both of
+    /// The preview's picture with the overlay on top. When arranging, both of
     /// its parts can be dragged around and resized there.
-    fn ui_layout_editor(&mut self, ui: &mut egui::Ui) {
+    fn ui_preview_picture(&mut self, ui: &mut egui::Ui) {
         let Some(preview) = self.preview.as_mut() else { return };
         let Some(entry) = self.entries.get(preview.clip_index) else {
             return;
         };
         let options = &mut self.settings.options;
-        let editable = options.mode != OutputMode::Subtitles;
+        let arranging = preview.purpose == PreviewPurpose::Arrange;
+        let editable = arranging && options.mode != OutputMode::Subtitles;
         if editable {
             ui_layout_controls(ui, &mut options.look.layout, &mut preview.selected, &mut self.presets);
-        } else {
+        } else if arranging {
             ui.weak("Where subtitles go, how big they are and whether they show is up to the video player.");
         }
 
@@ -1523,7 +1563,12 @@ impl App {
         ui.label(lines.join(" | "));
     }
 
-    fn try_render_preview(&self, idx: usize, ctx: &egui::Context) -> anyhow::Result<PreviewState> {
+    fn try_render_preview(
+        &self,
+        idx: usize,
+        purpose: PreviewPurpose,
+        ctx: &egui::Context,
+    ) -> anyhow::Result<PreviewState> {
         let entry = self
             .entries
             .get(idx)
@@ -1543,6 +1588,7 @@ impl App {
 
         let frame = extract_frame_at(&entry.video_path, entry.video_sync_sec)?;
         Ok(PreviewState {
+            purpose,
             clip_index: idx,
             picture: load_picture(ctx, &frame),
             size: frame.dimensions(),
@@ -2013,16 +2059,6 @@ fn ui_percent(
     response
 }
 
-/// Position, size and background of one part of the overlay.
-fn ui_element(ui: &mut egui::Ui, part: usize, layout: &mut Layout) {
-    let (name, margin) = PARTS[part];
-    let element = layout_part(layout, part);
-    ui.label(format!("{name}:"));
-    ui_position(ui, name, element, margin);
-    ui_percent(ui, &mut element.scale, Element::SCALE, "Size");
-    ui_percent(ui, &mut element.opacity, 0.0..=1.0, "Background").on_hover_text("How solid the background is");
-}
-
 fn run_worker(
     config: WorkerConfig,
     cancel_flag: &Arc<AtomicBool>,
@@ -2189,7 +2225,8 @@ mod tests {
         let mut app = app_with(&csv_path, &[(&video, "0:10")]);
         app.settings.options.graph = Some(app.settings.graph_style);
         let ctx = egui::Context::default();
-        app.render_preview(0, &ctx);
+        assert_eq!(app.clip_to_arrange_on(), Some(0));
+        app.render_preview(0, PreviewPurpose::Arrange, &ctx);
 
         let mut time = 0.0;
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
@@ -2292,9 +2329,19 @@ mod tests {
         frame(&mut app, Vec::new());
         assert_eq!(shown(&app, 1).0.x, dragged.x + 2);
 
-        // Nothing of it in subtitle mode.
-        app.settings.options.mode = OutputMode::Subtitles;
+        // Nothing of it in subtitle mode, nor while syncing.
         let before = app.settings.options.look.layout;
+        let (_, rect) = shown(&app, 1);
+        app.preview.as_mut().unwrap().purpose = PreviewPurpose::Sync;
+        drag(
+            &mut frame,
+            &mut app,
+            rect.center(),
+            rect.center() + egui::vec2(50.0, 50.0),
+        );
+        assert_eq!(app.settings.options.look.layout, before);
+        app.preview.as_mut().unwrap().purpose = PreviewPurpose::Arrange;
+        app.settings.options.mode = OutputMode::Subtitles;
         let (_, rect) = shown(&app, 1);
         drag(
             &mut frame,
