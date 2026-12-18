@@ -1,6 +1,6 @@
 # Builds every push to main for Windows and offers it as the pre-release
-# "beta", always under the same links. Tests run on Forgejo, see
-# .forgejo/workflows/ci.yml.
+# "beta", always under the same links, provided that the checks pass. They're
+# the ones from .forgejo/workflows/ci.yml, but on Windows rather than Linux.
 #
 # As a pre-release it's never GitHub's "latest" release, which is what the
 # GUI's update check asks for, so nobody on a stable version is told about it.
@@ -22,8 +22,25 @@ permissions:
   contents: write
 
 jobs:
+  check:
+    name: Check
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - name: Install ffmpeg
+        run: choco install ffmpeg --yes --no-progress
+      - run: cargo test --workspace --locked
+
   windows:
-    name: Windows
+    name: Build and publish
+    needs: check
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     defaults:
