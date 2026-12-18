@@ -306,8 +306,7 @@ fn concat_reencode(
     let fps = parts.iter().map(|p| p.fps).fold(0.0f64, f64::max);
     let with_audio = parts.iter().any(|p| p.has_audio);
 
-    let (encoder_name, pix_fmt, extra_args, _info) =
-        resolve_encoder(options.codec, options.preset, options.hw_accel, width, height);
+    let (encoder_name, pix_fmt, extra_args, _info) = resolve_encoder(options, width, height);
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-nostdin", "-v", "error"]);
@@ -576,16 +575,11 @@ mod tests {
     }
 
     fn default_options() -> ProcessingOptions {
-        use crate::pipeline::OutputResolution;
         ProcessingOptions {
             fields: Vec::new(),
             codec: crate::pipeline::Codec::Auto,
             preset: crate::pipeline::Preset::default(),
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         }
     }
 

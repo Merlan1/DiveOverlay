@@ -17,7 +17,7 @@ use dive_overlay_core::csv_data::{
 use dive_overlay_core::dives::{place_clips, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::ensure_ffmpeg_available;
 use dive_overlay_core::overlay::GraphStyle;
-use dive_overlay_core::pipeline::{Codec, OutputMode, OutputResolution, Preset, ProcessingOptions};
+use dive_overlay_core::pipeline::{Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality};
 use dive_overlay_core::sync::{compute_auto_sync, derive_output_path, parse_clip_spec, AutoSyncParams};
 use dive_overlay_core::{ClipJob, CoreError};
 
@@ -79,6 +79,11 @@ struct Args {
     /// veryslow, placebo. Ignored for other codecs.
     #[arg(long, default_value = "veryfast")]
     preset: String,
+
+    /// Picture quality: small, standard, high, best, or a number from 10 (best)
+    /// to 40 on x264's CRF scale, which is translated for other encoders
+    #[arg(long, default_value = "standard")]
+    quality: String,
 
     /// Tries to use hardware acceleration (Intel Quick Sync, NVIDIA NVENC,
     /// or AMD AMF) for H264/H265; falls back to software automatically if no
@@ -467,6 +472,13 @@ fn main() -> Result<()> {
         )
     })?;
 
+    let quality = Quality::parse(&args.quality).ok_or_else(|| {
+        anyhow!(
+            "Invalid --quality value: {} (expected: small, standard, high, best or a number from 10 to 40)",
+            args.quality
+        )
+    })?;
+
     let resolution = OutputResolution::parse(&args.resolution).ok_or_else(|| {
         anyhow!(
             "Invalid --resolution value: {} (expected: original, 4k, 1080p, 720p)",
@@ -486,6 +498,7 @@ fn main() -> Result<()> {
         fields,
         codec,
         preset,
+        quality,
         hw_accel: args.hw_accel,
         graph,
         mode,

@@ -10,7 +10,7 @@ use image::RgbImage;
 
 use crate::error::CoreError;
 use crate::ffprobe::{probe_video, ColorTags};
-use crate::model::{ClipJob, DiveSample, Field};
+use crate::model::{ClipJob, DiveSample, Field, DEFAULT_FIELDS};
 use crate::overlay::{build_overlay_lines, draw_depth_graph_yuv, draw_overlay_yuv, GraphStyle, OverlayCache};
 use crate::subtitle::build_srt;
 use crate::yuv::{ColorRange, Yuv420Frame};
@@ -114,6 +114,62 @@ impl Preset {
     }
 }
 
+/// How good the picture should look, trading off file size.
+///
+/// The number is on x264's CRF scale, the best known one: lower is better and
+/// larger, 18 is hard to tell from the source, and 6 more halve the size.
+/// Every other encoder gets the closest setting of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quality {
+    /// Each encoder's usual setting, about 23 for H.264 and H.265.
+    #[default]
+    Standard,
+    Crf(u8),
+}
+
+/// The named levels, in menu order.
+pub const QUALITIES: [(&str, Quality, &str); 4] = [
+    ("small", Quality::Crf(28), "Small file"),
+    ("standard", Quality::Standard, "Standard"),
+    ("high", Quality::Crf(18), "High"),
+    ("best", Quality::Crf(14), "Best, very large file"),
+];
+
+impl Quality {
+    pub const RANGE: std::ops::RangeInclusive<u8> = 10..=40;
+
+    /// Takes a level's name or a number in `RANGE`.
+    pub fn parse(s: &str) -> Option<Quality> {
+        let s = s.trim();
+        if let Some((_, quality, _)) = QUALITIES.iter().find(|(name, ..)| name.eq_ignore_ascii_case(s)) {
+            return Some(*quality);
+        }
+        s.parse().ok().filter(|crf| Self::RANGE.contains(crf)).map(Quality::Crf)
+    }
+
+    /// What `parse` takes.
+    pub fn name(self) -> String {
+        match (QUALITIES.iter().find(|(_, quality, _)| *quality == self), self) {
+            (Some((name, ..)), _) => name.to_string(),
+            (None, Quality::Crf(crf)) => crf.to_string(),
+            (None, Quality::Standard) => unreachable!("it has a name"),
+        }
+    }
+
+    fn software_args(self, codec: Codec) -> Vec<String> {
+        let Quality::Crf(crf) = self else { return Vec::new() };
+        match codec {
+            Codec::Auto | Codec::H264 => vec!["-crf".into(), crf.to_string()],
+            // x265 looks the same at a CRF about 5 higher; its default is 28.
+            Codec::H265 => vec!["-crf".into(), (crf + 5).to_string()],
+            // These only know a quantizer, from 2 (best) to 31.
+            Codec::Mpeg4 | Codec::Xvid | Codec::Mjpeg => {
+                vec!["-q:v".into(), (2 + crf.saturating_sub(14) / 2).to_string()]
+            }
+        }
+    }
+}
+
 /// Hardware video encoders that auto-detection can consider, one per GPU
 /// vendor's ffmpeg backend. Compiled-in support for an encoder (i.e. it
 /// showing up in `ffmpeg -encoders`) does not mean the corresponding
@@ -155,11 +211,16 @@ impl HwEncoder {
     /// files than the software encoders for comparable quality). The knob
     /// differs per backend: QSV/NVENC honor `-global_quality`, while AMF
     /// ignores it and needs its own constant-quantization rate control.
-    fn quality_args(self) -> Vec<&'static str> {
-        match self {
-            HwEncoder::Qsv | HwEncoder::Nvenc => vec!["-global_quality", "23"],
-            HwEncoder::Amf => vec!["-rc", "cqp", "-qp_i", "23", "-qp_p", "23"],
-        }
+    fn quality_args(self, quality: Quality) -> Vec<String> {
+        let level = match quality {
+            Quality::Standard => "23".to_string(),
+            Quality::Crf(crf) => crf.to_string(),
+        };
+        let args: &[&str] = match self {
+            HwEncoder::Qsv | HwEncoder::Nvenc => &["-global_quality", &level],
+            HwEncoder::Amf => &["-rc", "cqp", "-qp_i", &level, "-qp_p", &level],
+        };
+        args.iter().map(|arg| arg.to_string()).collect()
     }
 }
 
@@ -284,12 +345,17 @@ fn run_hw_encoder_probe(encoder_name: &str, pix_fmt: &str, width: u32, height: u
 /// straight to the probe -- a hardware encoder that can't do this size is
 /// not "available" for this job, however well it does 1080p.
 pub(crate) fn resolve_encoder(
-    codec: Codec,
-    preset: Preset,
-    hw_accel: bool,
+    options: &ProcessingOptions,
     width: u32,
     height: u32,
-) -> (&'static str, &'static str, Vec<&'static str>, EncoderInfo) {
+) -> (&'static str, &'static str, Vec<String>, EncoderInfo) {
+    let ProcessingOptions {
+        codec,
+        preset,
+        quality,
+        hw_accel,
+        ..
+    } = *options;
     if hw_accel {
         for hw in ENABLED_HW_CANDIDATES {
             if let Some(name) = hw.ffmpeg_encoder_name(codec) {
@@ -297,7 +363,7 @@ pub(crate) fn resolve_encoder(
                     return (
                         name,
                         "nv12",
-                        hw.quality_args(),
+                        hw.quality_args(quality),
                         EncoderInfo::Hardware {
                             backend: hw.backend_label(),
                             ffmpeg_name: name,
@@ -310,10 +376,10 @@ pub(crate) fn resolve_encoder(
 
     let name = codec.ffmpeg_codec_name();
     let preset_name = codec.supports_preset().then(|| preset.ffmpeg_name());
-    let extra_args = match preset_name {
-        Some(p) => vec!["-preset", p],
-        None => Vec::new(),
-    };
+    let mut extra_args = quality.software_args(codec);
+    if let Some(preset) = preset_name {
+        extra_args.extend(["-preset".to_string(), preset.to_string()]);
+    }
     (
         name,
         "yuv420p",
@@ -470,6 +536,7 @@ pub struct ProcessingOptions {
     pub fields: Vec<Field>,
     pub codec: Codec,
     pub preset: Preset,
+    pub quality: Quality,
     pub hw_accel: bool,
     /// The depth graph, or `None` to leave it out.
     pub graph: Option<GraphStyle>,
@@ -478,6 +545,22 @@ pub struct ProcessingOptions {
     /// Ignored in `OutputMode::Subtitles`, which re-muxes losslessly and so
     /// cannot resize without defeating its own purpose.
     pub resolution: OutputResolution,
+}
+
+impl Default for ProcessingOptions {
+    fn default() -> Self {
+        Self {
+            fields: DEFAULT_FIELDS.to_vec(),
+            codec: Codec::Auto,
+            preset: Preset::default(),
+            quality: Quality::default(),
+            hw_accel: false,
+            graph: None,
+            mode: OutputMode::Overlay,
+            interpolate: false,
+            resolution: OutputResolution::Original,
+        }
+    }
 }
 
 /// Reads an ffmpeg child's stderr to EOF on a background thread (so the
@@ -686,9 +769,7 @@ fn spawn_encoder(
     width: u32,
     height: u32,
     fps: f64,
-    codec: Codec,
-    preset: Preset,
-    hw_accel: bool,
+    options: &ProcessingOptions,
     range: ColorRange,
     color_tags: &ColorTags,
     duration_sec: Option<f64>,
@@ -701,7 +782,7 @@ fn spawn_encoder(
 
     let size_arg = format!("{width}x{height}");
     let fps_arg = format!("{fps}");
-    let (encoder_name, pix_fmt, extra_args, info) = resolve_encoder(codec, preset, hw_accel, width, height);
+    let (encoder_name, pix_fmt, extra_args, info) = resolve_encoder(options, width, height);
 
     // The input pix_fmt matches what the decoder emits; the output one
     // (further down, from `resolve_encoder`) is unchanged, so full-range
@@ -815,9 +896,7 @@ pub fn process_clip(
         out_width,
         out_height,
         info.fps,
-        options.codec,
-        options.preset,
-        options.hw_accel,
+        options,
         range,
         &info.color_tags,
         info.duration_sec,
@@ -1109,13 +1188,7 @@ mod tests {
         };
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         let err = process_clip(
             &job,
@@ -1148,13 +1221,7 @@ mod tests {
         };
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         let err = process_clip(
             &job,
@@ -1201,13 +1268,7 @@ mod tests {
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         let completed = process_clip(
             &job,
@@ -1257,13 +1318,7 @@ mod tests {
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         process_clip(
             &job,
@@ -1318,13 +1373,8 @@ mod tests {
             };
             let options = ProcessingOptions {
                 fields: vec![Field::Depth],
-                codec: Codec::Auto,
                 preset: Preset::UltraFast,
-                hw_accel: false,
-                graph: None,
-                mode: OutputMode::Overlay,
-                interpolate: false,
-                resolution: OutputResolution::Original,
+                ..Default::default()
             };
             let samples = [sample(0.0, 1.0)];
             process_clip(
@@ -1445,13 +1495,9 @@ mod tests {
         };
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
-            codec: Codec::Auto,
             preset: Preset::UltraFast,
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
             resolution: OutputResolution::Hd720p,
+            ..Default::default()
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1483,13 +1529,8 @@ mod tests {
         };
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
-            codec: Codec::Auto,
             preset: Preset::UltraFast,
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1545,7 +1586,8 @@ mod tests {
     /// with or without a GPU -- this must resolve to software.
     #[test]
     fn resolve_encoder_falls_back_to_software_for_a_frame_size_no_hardware_supports() {
-        let (name, pix_fmt, _args, info) = resolve_encoder(Codec::H264, Preset::Fast, true, 16384, 16384);
+        let (name, pix_fmt, _args, info) =
+            resolve_encoder(&encoder_options(Codec::H264, Preset::Fast, true), 16384, 16384);
         assert_eq!(name, "libx264");
         assert_eq!(pix_fmt, "yuv420p");
         assert!(
@@ -1564,7 +1606,8 @@ mod tests {
 
     #[test]
     fn resolve_encoder_uses_software_when_hw_accel_disabled() {
-        let (name, pix_fmt, args, info) = resolve_encoder(Codec::H264, Preset::Fast, false, 1920, 1080);
+        let (name, pix_fmt, args, info) =
+            resolve_encoder(&encoder_options(Codec::H264, Preset::Fast, false), 1920, 1080);
         assert_eq!(name, "libx264");
         assert_eq!(pix_fmt, "yuv420p");
         assert_eq!(args, vec!["-preset", "fast"]);
@@ -1581,7 +1624,8 @@ mod tests {
     fn resolve_encoder_ignores_hw_accel_for_codecs_without_a_hardware_path() {
         // mpeg4/xvid/mjpeg have no hardware encoder in any backend, so
         // hw_accel=true must still resolve to the software encoder.
-        let (name, pix_fmt, args, info) = resolve_encoder(Codec::Mpeg4, Preset::VeryFast, true, 1920, 1080);
+        let (name, pix_fmt, args, info) =
+            resolve_encoder(&encoder_options(Codec::Mpeg4, Preset::VeryFast, true), 1920, 1080);
         assert_eq!(name, "mpeg4");
         assert_eq!(pix_fmt, "yuv420p");
         assert!(args.is_empty());
@@ -1594,16 +1638,62 @@ mod tests {
         ));
     }
 
+    fn encoder_options(codec: Codec, preset: Preset, hw_accel: bool) -> ProcessingOptions {
+        ProcessingOptions {
+            codec,
+            preset,
+            hw_accel,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quality_levels_round_trip_and_reject_nonsense() {
+        for (name, quality, _) in QUALITIES {
+            assert_eq!(Quality::parse(name), Some(quality));
+            assert_eq!(quality.name(), name);
+        }
+        assert_eq!(Quality::parse("20"), Some(Quality::Crf(20)));
+        assert_eq!(Quality::Crf(20).name(), "20");
+        for bad in ["", "9", "41", "-1", "great"] {
+            assert_eq!(Quality::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn quality_reaches_every_encoder_and_standard_changes_nothing() {
+        let args = |codec, quality| {
+            let options = ProcessingOptions {
+                codec,
+                quality,
+                ..Default::default()
+            };
+            resolve_encoder(&options, 320, 240).2.join(" ")
+        };
+        assert_eq!(args(Codec::H264, Quality::Standard), "-preset veryfast");
+        assert_eq!(args(Codec::Mpeg4, Quality::Standard), "");
+        assert_eq!(args(Codec::Auto, Quality::Crf(18)), "-crf 18 -preset veryfast");
+        assert_eq!(args(Codec::H265, Quality::Crf(18)), "-crf 23 -preset veryfast");
+        assert_eq!(args(Codec::Mjpeg, Quality::Crf(18)), "-q:v 4");
+        let hw = |hw: HwEncoder, quality| hw.quality_args(quality).join(" ");
+        assert_eq!(hw(HwEncoder::Nvenc, Quality::Standard), "-global_quality 23");
+        assert_eq!(hw(HwEncoder::Qsv, Quality::Crf(28)), "-global_quality 28");
+        assert_eq!(hw(HwEncoder::Amf, Quality::Crf(14)), "-rc cqp -qp_i 14 -qp_p 14");
+    }
+
     #[test]
     fn hw_encoder_maps_amf_names_and_quality_args() {
         assert_eq!(HwEncoder::Amf.ffmpeg_encoder_name(Codec::Auto), Some("h264_amf"));
         assert_eq!(HwEncoder::Amf.ffmpeg_encoder_name(Codec::H265), Some("hevc_amf"));
         // AMF ignores -global_quality; it needs its own CQP rate control.
         assert_eq!(
-            HwEncoder::Amf.quality_args(),
+            HwEncoder::Amf.quality_args(Quality::Standard),
             vec!["-rc", "cqp", "-qp_i", "23", "-qp_p", "23"]
         );
-        assert_eq!(HwEncoder::Qsv.quality_args(), vec!["-global_quality", "23"]);
+        assert_eq!(
+            HwEncoder::Qsv.quality_args(Quality::Standard),
+            vec!["-global_quality", "23"]
+        );
         assert!(ENABLED_HW_CANDIDATES.contains(&HwEncoder::Amf));
     }
 
@@ -1671,13 +1761,8 @@ mod tests {
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
             hw_accel: true,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -1744,13 +1829,8 @@ mod tests {
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
         let options = ProcessingOptions {
             fields: vec![Field::Time, Field::Depth, Field::Temp],
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
-            hw_accel: false,
             graph: Some(GraphStyle::SoFar),
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -1817,13 +1897,7 @@ mod tests {
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_for_progress = stop_flag.clone();
@@ -1865,11 +1939,7 @@ mod tests {
             fields: vec![Field::Depth],
             codec: Codec::H265,
             preset: Preset::UltraFast,
-            hw_accel: false,
-            graph: None,
-            mode: OutputMode::Overlay,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -1913,13 +1983,8 @@ mod tests {
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
         let options = ProcessingOptions {
             fields: vec![Field::Time, Field::Depth],
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
-            hw_accel: false,
-            graph: None,
             mode: OutputMode::Subtitles,
-            interpolate: false,
-            resolution: OutputResolution::Original,
+            ..Default::default()
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
 

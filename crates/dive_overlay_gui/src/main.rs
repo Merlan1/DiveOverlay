@@ -19,7 +19,7 @@ use dive_overlay_core::overlay::{
     build_overlay_lines, draw_depth_graph, draw_overlay, GraphStyle, OverlayCache, GRAPH_STYLES,
 };
 use dive_overlay_core::pipeline::{
-    extract_frame_at, Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, OUTPUT_RESOLUTIONS,
+    extract_frame_at, Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality, OUTPUT_RESOLUTIONS,
 };
 use dive_overlay_core::RgbImage;
 
@@ -1403,6 +1403,7 @@ impl App {
                 fields,
                 codec,
                 preset,
+                quality: Quality::Standard,
                 hw_accel: self.hw_accel,
                 graph: self.show_graph.then_some(self.graph_style),
                 resolution: self.resolution,
@@ -1528,13 +1529,7 @@ mod tests {
     fn options(fields: Vec<Field>) -> ProcessingOptions {
         ProcessingOptions {
             fields,
-            codec: Codec::Auto,
-            preset: Preset::VeryFast,
-            hw_accel: false,
-            graph: None,
-            resolution: OutputResolution::Original,
-            mode: OutputMode::Overlay,
-            interpolate: false,
+            ..Default::default()
         }
     }
 

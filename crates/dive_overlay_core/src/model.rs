@@ -40,6 +40,9 @@ pub enum Field {
 /// Sorted to match the original Python's `sorted(allowed)` in error messages.
 pub const ALLOWED_FIELD_NAMES: [&str; 5] = ["depth", "hr", "pressure", "temp", "time"];
 
+/// What is shown unless the user chose otherwise.
+pub const DEFAULT_FIELDS: [Field; 5] = [Field::Time, Field::Depth, Field::Temp, Field::Pressure, Field::Hr];
+
 impl Field {
     pub fn parse(s: &str) -> Option<Field> {
         match s {
