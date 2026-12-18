@@ -92,6 +92,58 @@ impl Position {
             .expect("every combination is listed")
     }
 
+    /// The position of something that is at `area`, measured from the edges
+    /// it's closest to.
+    pub fn of(area: &Area, frame: (u32, u32)) -> Position {
+        let third = |start: i32, size: i32, frame: u32| ((start * 2 + size).max(0) as u32 * 3 / (frame * 2)).min(2);
+        let horizontal = match third(area.x, area.width, frame.0) {
+            0 => Horizontal::Left,
+            1 => Horizontal::Center,
+            _ => Horizontal::Right,
+        };
+        let vertical = match third(area.y, area.height, frame.1) {
+            0 => Vertical::Top,
+            1 => Vertical::Middle,
+            _ => Vertical::Bottom,
+        };
+        Position::from(horizontal, vertical, area, frame)
+    }
+
+    /// The same, measured from a given edge or the center.
+    fn from(horizontal: Horizontal, vertical: Vertical, area: &Area, frame: (u32, u32)) -> Position {
+        let distance = |from_start: bool, from_end: bool, start: i32, size: i32, frame: u32| {
+            // The middle of the pixel, or rounding could end up in the one before.
+            let start = start as f64 + 0.5;
+            let pixels = if from_start {
+                start
+            } else if from_end {
+                (frame as i32 - size) as f64 - start
+            } else {
+                start - (frame as i32 - size) as f64 / 2.0
+            };
+            // As precise as it's written down.
+            (pixels / frame as f64 * 10_000.0).round() / 100.0 / 100.0
+        };
+        Position {
+            horizontal,
+            vertical,
+            x: distance(
+                horizontal == Horizontal::Left,
+                horizontal == Horizontal::Right,
+                area.x,
+                area.width,
+                frame.0,
+            ),
+            y: distance(
+                vertical == Vertical::Top,
+                vertical == Vertical::Bottom,
+                area.y,
+                area.height,
+                frame.1,
+            ),
+        }
+    }
+
     /// The top left corner of an element of this size, inside the picture as
     /// far as it fits.
     fn place(&self, size: (f64, f64), frame: (u32, u32)) -> (i32, i32) {
@@ -148,7 +200,103 @@ pub struct Element {
 
 impl Element {
     pub const SCALE: std::ops::RangeInclusive<f64> = 0.5..=3.0;
+
+    /// Moves it to `area`, or to the nearest of the usual places within
+    /// `tolerance` pixels: the margins and the middle, for each direction on
+    /// its own. Returns the lines it was caught by, for showing them.
+    pub fn move_to(&mut self, area: Area, frame: (u32, u32), margin: (f64, f64), tolerance: f64) -> SnapLines {
+        let caught = |start: i32, size: i32, frame: u32, margin: f64| {
+            let (frame, size) = (frame as f64, size as f64);
+            let places = [
+                (frame * margin, frame * margin),
+                ((frame - size) / 2.0, frame / 2.0),
+                (frame * (1.0 - margin) - size, frame * (1.0 - margin)),
+            ];
+            let distance = |place: &(f64, f64)| (place.0 - start as f64).abs();
+            places
+                .into_iter()
+                .filter(|place| distance(place) <= tolerance)
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        };
+        let x = caught(area.x, area.width, frame.0, margin.0);
+        let y = caught(area.y, area.height, frame.1, margin.1);
+        self.position = Position::of(
+            &Area {
+                x: x.map_or(area.x, |(start, _)| start.round() as i32),
+                y: y.map_or(area.y, |(start, _)| start.round() as i32),
+                ..area
+            },
+            frame,
+        );
+        // Rounding to pixels must not leave it a hair off.
+        let usual = Position::at(self.position.horizontal, self.position.vertical, margin);
+        if x.is_some() && (self.position.x - usual.x).abs() * frame.0 as f64 <= 1.0 {
+            self.position.x = usual.x;
+        }
+        if y.is_some() && (self.position.y - usual.y).abs() * frame.1 as f64 <= 1.0 {
+            self.position.y = usual.y;
+        }
+        SnapLines {
+            x: x.map(|(_, line)| line),
+            y: y.map(|(_, line)| line),
+        }
+    }
+
+    /// Resizes it by dragging one corner to `to`, with the opposite one staying
+    /// where it is. `before` and `area` are how it was when the drag began.
+    pub fn resize(&mut self, before: &Element, area: &Area, corner: Corner, to: (f64, f64), frame: (u32, u32)) {
+        let reach = |start: i32, size: i32, towards_end: bool, to: f64| {
+            if towards_end {
+                to - start as f64
+            } else {
+                (start + size) as f64 - to
+            }
+        };
+        let wider = reach(area.x, area.width, corner.right, to.0) / area.width.max(1) as f64;
+        let taller = reach(area.y, area.height, corner.bottom, to.1) / area.height.max(1) as f64;
+        let scale = before.scale * wider.max(taller);
+        self.scale = (scale.clamp(*Self::SCALE.start(), *Self::SCALE.end()) * 100.0).round() / 100.0;
+        let horizontal = if corner.right {
+            Horizontal::Left
+        } else {
+            Horizontal::Right
+        };
+        let vertical = if corner.bottom { Vertical::Top } else { Vertical::Bottom };
+        self.position = Position::from(horizontal, vertical, area, frame);
+    }
 }
+
+/// Where an element snapped to, in picture pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SnapLines {
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Corner {
+    pub right: bool,
+    pub bottom: bool,
+}
+
+pub const CORNERS: [Corner; 4] = [
+    Corner {
+        right: false,
+        bottom: false,
+    },
+    Corner {
+        right: true,
+        bottom: false,
+    },
+    Corner {
+        right: false,
+        bottom: true,
+    },
+    Corner {
+        right: true,
+        bottom: true,
+    },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
@@ -318,6 +466,92 @@ mod tests {
             (area.x + area.width, area.y + area.height)
         };
         assert_eq!(corner((200, 100)), corner((400, 300)));
+    }
+
+    /// Moving something anywhere has to leave it there, within the two pixels
+    /// that rounding and the chroma grid cost.
+    #[test]
+    fn an_element_stays_where_it_was_dragged() {
+        for frame in FRAMES {
+            let size = (frame.0 as i32 / 5, frame.1 as i32 / 7);
+            for step_x in 0..=16 {
+                for step_y in 0..=16 {
+                    let area = Area {
+                        x: (frame.0 as i32 - size.0) * step_x / 16,
+                        y: (frame.1 as i32 - size.1) * step_y / 16,
+                        width: size.0,
+                        height: size.1,
+                    };
+                    let mut layout = Layout::default();
+                    layout.info.move_to(area, frame, Layout::INFO_MARGIN, 0.0);
+                    let drawn = arrange(&layout, Some((size.0 as u32, size.1 as u32)), None, frame)
+                        .0
+                        .unwrap();
+                    let off = (drawn.x - area.x).abs().max((drawn.y - area.y).abs());
+                    assert!(off <= 2, "{frame:?} {area:?} {drawn:?}");
+                    // And it can be written down.
+                    let position = layout.info.position;
+                    assert_eq!(Position::parse(&position.name(), (0.0, 0.0)), Some(position));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_near_a_usual_place_snaps_to_it() {
+        let frame = (1920, 1080);
+        let mut element = Layout::default().info;
+        let mut drag = |x, y| {
+            let area = Area {
+                x,
+                y,
+                width: 301,
+                height: 201,
+            };
+            let lines = element.move_to(area, frame, Layout::INFO_MARGIN, 12.0);
+            (element.position.name(), lines.x.is_some(), lines.y.is_some())
+        };
+        assert_eq!(drag(80, 60), ("top-left:4,6".to_string(), true, true));
+        assert_eq!(drag(1920 - 301 - 70, 400), ("right:4,-3.61".to_string(), true, false));
+        assert_eq!(drag(805, 445), ("center:0,0".to_string(), true, true));
+        assert_eq!(
+            drag(300, 1080 - 201 - 60),
+            ("bottom-left:15.65,6".to_string(), false, true)
+        );
+    }
+
+    #[test]
+    fn resizing_keeps_the_opposite_corner_in_place() {
+        let frame = (1920, 1080);
+        let before = Layout::default().graph;
+        let area = Area {
+            x: 600,
+            y: 400,
+            width: 614,
+            height: 194,
+        };
+        for corner in CORNERS {
+            let mut element = before;
+            let x = if corner.right { area.x + 921 } else { area.x - 307 };
+            element.resize(&before, &area, corner, (x as f64, 500.0), frame);
+            assert_eq!(element.scale, 1.5);
+            let layout = Layout {
+                graph: element,
+                ..Layout::default()
+            };
+            let drawn = arrange(&layout, None, Some((921.0, 291.0)), frame).1.unwrap();
+            let fixed = |area: &Area| {
+                (
+                    if corner.right { area.x } else { area.x + area.width },
+                    if corner.bottom { area.y } else { area.y + area.height },
+                )
+            };
+            let (one, two) = (fixed(&area), fixed(&drawn));
+            assert!((one.0 - two.0).abs() <= 2 && (one.1 - two.1).abs() <= 2, "{corner:?}");
+        }
+        let mut element = before;
+        element.resize(&before, &area, CORNERS[3], (9999.0, 0.0), frame);
+        assert_eq!(element.scale, *Element::SCALE.end());
     }
 
     #[test]

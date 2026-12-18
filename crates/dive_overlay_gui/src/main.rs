@@ -15,14 +15,14 @@ use dive_overlay_core::csv_data::{
 use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::probe_video;
 use dive_overlay_core::import::LOG_EXTENSIONS;
-use dive_overlay_core::layout::{Element, Layout, Position, POSITIONS};
+use dive_overlay_core::layout::{Area, Corner, Element, Layout, Position, SnapLines, CORNERS, POSITIONS};
 use dive_overlay_core::model::FIELDS;
-use dive_overlay_core::overlay::{build_overlay_lines, draw, Graph, OverlayCache, GRAPH_STYLES};
+use dive_overlay_core::overlay::{build_overlay_lines, Graph, OverlayCache, GRAPH_STYLES};
 use dive_overlay_core::pipeline::{
     extract_frame_at, Excerpt, OutputMode, ProcessingOptions, CODECS, OUTPUT_RESOLUTIONS, PRESETS, QUALITIES,
 };
 use dive_overlay_core::project::{Project, ProjectClip, ProjectLog, PROJECT_EXTENSION};
-use dive_overlay_core::settings::Settings;
+use dive_overlay_core::settings::{layout_from_json, layout_to_json, Settings};
 use dive_overlay_core::units::UNIT_SYSTEMS;
 use dive_overlay_core::RgbImage;
 
@@ -42,6 +42,9 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             let mut app = App::default();
             app.restore_settings(cc.storage.and_then(|storage| storage.get_string(SETTINGS_KEY)));
+            if let Some(saved) = cc.storage.and_then(|storage| storage.get_string(PRESETS_KEY)) {
+                app.presets = LayoutPresets::from_json(&saved);
+            }
             // Files opened with the program or dropped onto its icon.
             app.add_dropped(std::env::args_os().skip(1).map(PathBuf::from).collect());
             let (tx, rx) = std::sync::mpsc::channel();
@@ -154,13 +157,16 @@ impl ClipDialogState {
 
 struct PreviewState {
     clip_index: usize,
-    /// The decoded frame *without* the overlay drawn on it. Typing in the
-    /// CSV sync field redraws the info box straight from this, so only
-    /// moving the video position pays for another ffmpeg seek and decode.
-    frame: RgbImage,
-    texture: egui::TextureHandle,
-    size: egui::Vec2,
-    lines: Vec<String>,
+    /// The picture without the overlay. That lies on top of it in separate
+    /// textures, so moving it around doesn't touch the picture, which takes a
+    /// seek to decode and is large.
+    picture: egui::TextureHandle,
+    size: (u32, u32),
+    overlay: OverlayCache,
+    /// The info box and the depth graph, as in `PARTS`.
+    tiles: [Option<ShownTile>; 2],
+    selected: Option<usize>,
+    drag: Option<Drag>,
     /// Clip length, so the scrub buttons can't walk off the end of the
     /// video into an opaque "could not read a frame" error.
     duration_sec: f64,
@@ -170,6 +176,36 @@ struct PreviewState {
     /// held here and only written back to the clip once they parse.
     csv_sync_edit: String,
     csv_sync_error: Option<String>,
+}
+
+struct ShownTile {
+    texture: egui::TextureHandle,
+    rendering: u64,
+    area: Area,
+}
+
+/// Moving a part of the overlay, or resizing it by a corner.
+struct Drag {
+    /// How the part was when the drag began.
+    before: Element,
+    area: Area,
+    /// How far the pointer has come, in picture pixels.
+    moved: egui::Vec2,
+    snapped: SnapLines,
+}
+
+/// The parts of the overlay, with the distances from the edges their named
+/// positions stand for.
+const PARTS: [(&str, (f64, f64)); 2] = [
+    ("Info box", Layout::INFO_MARGIN),
+    ("Depth profile", Layout::GRAPH_MARGIN),
+];
+
+fn layout_part(layout: &mut Layout, part: usize) -> &mut Element {
+    match part {
+        0 => &mut layout.info,
+        _ => &mut layout.graph,
+    }
 }
 
 /// Applies one scrub step to a video sync point, keeping it inside the clip.
@@ -189,6 +225,7 @@ fn scrubbed_video_sync(current: f64, delta: f64, duration_sec: f64) -> f64 {
 struct App {
     logs: Vec<LogEntry>,
     settings: Settings,
+    presets: LayoutPresets,
     merge_output: String,
     project_file: Option<PathBuf>,
     test_excerpt: Excerpt,
@@ -215,6 +252,7 @@ impl Default for App {
         Self {
             logs: Vec::new(),
             settings: Settings::default(),
+            presets: LayoutPresets::default(),
             merge_output: String::new(),
             project_file: None,
             test_excerpt: Excerpt {
@@ -278,10 +316,12 @@ impl eframe::App for App {
     /// Called now and then, and on closing.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(SETTINGS_KEY, self.settings.to_json().to_string());
+        storage.set_string(PRESETS_KEY, self.presets.to_json());
     }
 }
 
 const SETTINGS_KEY: &str = "settings";
+const PRESETS_KEY: &str = "layouts";
 
 impl App {
     /// Takes over the settings of the last session. Values from another
@@ -485,10 +525,10 @@ impl App {
         let shows_graph = options.graph.is_some();
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!subtitle_mode, |ui| {
-                ui_element(ui, "Info box:", &mut layout.info, Layout::INFO_MARGIN);
+                ui_element(ui, 0, layout);
             });
             ui.add_enabled_ui(!subtitle_mode && shows_graph, |ui| {
-                ui_element(ui, "Depth profile:", &mut layout.graph, Layout::GRAPH_MARGIN);
+                ui_element(ui, 1, layout);
             });
         });
         ui.horizontal(|ui| {
@@ -1211,6 +1251,7 @@ impl App {
         egui::Window::new("Sync preview")
             .open(&mut open)
             .resizable(true)
+            .default_size([900.0, 680.0])
             .show(ctx, |ui| {
                 if let Some(entry) = self.entries.get(clip_index) {
                     ui.label(format!(
@@ -1298,14 +1339,7 @@ impl App {
 
                 ui.separator();
 
-                if let Some(preview) = &self.preview {
-                    let available = ui.available_size();
-                    let scale = (available.x / preview.size.x).clamp(0.05, 1.0);
-                    let display_size = preview.size * scale;
-                    let sized = egui::load::SizedTexture::new(preview.texture.id(), display_size);
-                    ui.add(egui::Image::from_texture(sized));
-                    ui.label(preview.lines.join(" | "));
-                }
+                self.ui_layout_editor(ui);
             });
 
         if !open {
@@ -1343,7 +1377,6 @@ impl App {
                     if let Some(preview) = self.preview.as_mut() {
                         preview.csv_sync_error = None;
                     }
-                    self.redraw_preview_overlay(ctx);
                 }
                 // Half-typed input is normal while someone is still typing,
                 // so this only marks the field -- the clip keeps its last
@@ -1383,76 +1416,101 @@ impl App {
             }
         };
 
-        let preview = self.preview.as_ref().expect("checked above");
-        let drawn = self.draw_preview_frame(idx, &frame, &preview.log, ctx);
-        match drawn {
-            Ok((texture, size, lines)) => {
-                let preview = self.preview.as_mut().expect("checked above");
-                preview.frame = frame;
-                preview.texture = texture;
-                preview.size = size;
-                preview.lines = lines;
-            }
-            Err(e) => self.log_lines.push(format!("Preview failed: {e}")),
+        if let Some(preview) = self.preview.as_mut() {
+            preview.size = frame.dimensions();
+            preview.picture = load_picture(ctx, &frame);
         }
     }
 
-    /// Redraws the info box on the frame already on screen -- what a
-    /// keystroke in the CSV sync field triggers, with no ffmpeg call at all.
-    fn redraw_preview_overlay(&mut self, ctx: &egui::Context) {
-        let Some(preview) = self.preview.as_ref() else { return };
-        let idx = preview.clip_index;
-        let drawn = self.draw_preview_frame(idx, &preview.frame, &preview.log, ctx);
-        match drawn {
-            Ok((texture, size, lines)) => {
-                let preview = self.preview.as_mut().expect("checked above");
-                preview.texture = texture;
-                preview.size = size;
-                preview.lines = lines;
-            }
-            Err(e) => self.log_lines.push(format!("Preview failed: {e}")),
+    /// The preview's picture with the overlay on top. In overlay mode both of
+    /// its parts can be dragged around and resized there.
+    fn ui_layout_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(preview) = self.preview.as_mut() else { return };
+        let Some(entry) = self.entries.get(preview.clip_index) else {
+            return;
+        };
+        let options = &mut self.settings.options;
+        let editable = options.mode == OutputMode::Overlay;
+        if editable {
+            ui_layout_controls(ui, &mut options.look.layout, &mut preview.selected, &mut self.presets);
+        } else {
+            ui.weak("Where subtitles go, how big they are and whether they show is up to the video player.");
         }
-    }
 
-    /// Draws the clip's current CSV sync onto a copy of `frame` and uploads
-    /// it as a texture. `frame` itself stays clean so it can be redrawn
-    /// again with a different sync point.
-    fn draw_preview_frame(
-        &self,
-        idx: usize,
-        frame: &RgbImage,
-        log: &DiveLog,
-        ctx: &egui::Context,
-    ) -> anyhow::Result<(egui::TextureHandle, egui::Vec2, Vec<String>)> {
-        let entry = self
-            .entries
-            .get(idx)
-            .ok_or_else(|| anyhow::anyhow!("Invalid clip index"))?;
-        let options = &self.settings.options;
+        let size = egui::vec2(preview.size.0 as f32, preview.size.1 as f32);
+        // Room for the line of text below.
+        let available = ui.available_size() - egui::vec2(0.0, 24.0);
+        let scale = (available.x / size.x).min(available.y / size.y).clamp(0.05, 1.0);
+        let (picture, response) = ui.allocate_exact_size(size * scale, egui::Sense::click());
+        if editable {
+            if response.clicked() {
+                preview.selected = None;
+            }
+            edit_layout(ui, preview, picture, &mut options.look.layout);
+        }
+
         let dive_sec = entry.preview_dive_sec();
-        let (samples, times) = (&log.samples, &log.times);
-
-        let mut frame = frame.clone();
-        let lines = build_overlay_lines(
-            &options.fields,
-            samples,
-            times,
-            dive_sec,
-            options.interpolate,
-            options.look.units,
-        );
+        let (samples, times) = (&preview.log.samples[..], &preview.log.times[..]);
+        let units = options.look.units;
+        let lines = build_overlay_lines(&options.fields, samples, times, dive_sec, options.interpolate, units);
         let graph = options.graph.map(|style| Graph {
             samples,
             times,
             dive_sec,
             style,
         });
-        draw(&mut frame, &lines, graph, &options.look, &mut OverlayCache::new());
+        let tiles = preview.overlay.tiles(&lines, graph, &options.look, preview.size);
 
-        let (w, h) = frame.dimensions();
-        let color_image = egui::ColorImage::from_rgb([w as usize, h as usize], frame.as_raw());
-        let texture = ctx.load_texture(format!("preview-{idx}"), color_image, egui::TextureOptions::default());
-        Ok((texture, egui::vec2(w as f32, h as f32), lines))
+        let painter = ui.painter_at(picture);
+        let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.image(preview.picture.id(), picture, whole, egui::Color32::WHITE);
+        for (part, (shown, tile)) in preview.tiles.iter_mut().zip(tiles).enumerate() {
+            let Some(tile) = tile else {
+                *shown = None;
+                continue;
+            };
+            match shown {
+                Some(shown) if shown.rendering == tile.rendering => shown.area = tile.area,
+                _ => {
+                    let (w, h) = tile.image.dimensions();
+                    let pixels = tile.image.as_raw();
+                    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], pixels);
+                    let texture = ui
+                        .ctx()
+                        .load_texture(PARTS[part].0, image, egui::TextureOptions::default());
+                    *shown = Some(ShownTile {
+                        texture,
+                        rendering: tile.rendering,
+                        area: tile.area,
+                    });
+                }
+            }
+            let Some(shown) = shown else { continue };
+            let rect = on_screen(&shown.area, picture, scale);
+            painter.image(shown.texture.id(), rect, whole, egui::Color32::WHITE);
+            if editable && preview.selected == Some(part) {
+                let accent = ui.visuals().selection.bg_fill;
+                painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Outside);
+                for corner in CORNERS {
+                    painter.circle(
+                        corner_of(rect, corner),
+                        5.0,
+                        egui::Color32::WHITE,
+                        egui::Stroke::new(1.5, accent),
+                    );
+                }
+            }
+        }
+        if let Some(drag) = &preview.drag {
+            let line = egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 200, 0));
+            if let Some(x) = drag.snapped.x {
+                painter.vline(picture.left() + x as f32 * scale, picture.y_range(), line);
+            }
+            if let Some(y) = drag.snapped.y {
+                painter.hline(picture.x_range(), picture.top() + y as f32 * scale, line);
+            }
+        }
+        ui.label(lines.join(" | "));
     }
 
     fn try_render_preview(&self, idx: usize, ctx: &egui::Context) -> anyhow::Result<PreviewState> {
@@ -1474,14 +1532,14 @@ impl App {
         let duration_sec = probe_video(&entry.video_path)?.duration_sec.unwrap_or(0.0);
 
         let frame = extract_frame_at(&entry.video_path, entry.video_sync_sec)?;
-        let (texture, size, lines) = self.draw_preview_frame(idx, &frame, &log, ctx)?;
-
         Ok(PreviewState {
             clip_index: idx,
-            frame,
-            texture,
-            size,
-            lines,
+            picture: load_picture(ctx, &frame),
+            size: frame.dimensions(),
+            overlay: OverlayCache::new(),
+            tiles: [None, None],
+            selected: None,
+            drag: None,
             duration_sec,
             log,
             csv_sync_edit: entry.csv_sync_mmss.clone(),
@@ -1667,13 +1725,257 @@ impl App {
     }
 }
 
-/// Position, size and background of one part of the overlay.
-fn ui_element(ui: &mut egui::Ui, label: &str, element: &mut Element, margin: (f64, f64)) {
-    ui.label(label);
+fn load_picture(ctx: &egui::Context, frame: &RgbImage) -> egui::TextureHandle {
+    let (w, h) = frame.dimensions();
+    let image = egui::ColorImage::from_rgb([w as usize, h as usize], frame.as_raw());
+    ctx.load_texture("preview", image, egui::TextureOptions::default())
+}
+
+/// Where a part of the picture is in the window.
+fn on_screen(area: &Area, picture: egui::Rect, scale: f32) -> egui::Rect {
+    let corner = egui::vec2(area.x as f32, area.y as f32) * scale;
+    let size = egui::vec2(area.width as f32, area.height as f32) * scale;
+    egui::Rect::from_min_size(picture.min + corner, size)
+}
+
+fn corner_of(rect: egui::Rect, corner: Corner) -> egui::Pos2 {
+    egui::pos2(
+        if corner.right { rect.right() } else { rect.left() },
+        if corner.bottom { rect.bottom() } else { rect.top() },
+    )
+}
+
+/// Dragging and the arrow keys in the preview's picture. Works on the areas
+/// shown last, which is what the user is pointing at.
+fn edit_layout(ui: &mut egui::Ui, preview: &mut PreviewState, picture: egui::Rect, layout: &mut Layout) {
+    /// On screen, so that it feels the same at every size of the window.
+    const SNAP_DISTANCE: f32 = 8.0;
+    const HANDLE_SIZE: f32 = 16.0;
+    let frame = preview.size;
+    let scale = picture.width() / frame.0 as f32;
+
+    let mut grabbed = Vec::new();
+    for (part, tile) in preview.tiles.iter().enumerate() {
+        let Some(tile) = tile else { continue };
+        let rect = on_screen(&tile.area, picture, scale);
+        let id = ui.id().with(("part", part));
+        let response = ui.interact(rect, id, egui::Sense::click_and_drag());
+        grabbed.push((part, None, response.on_hover_cursor(egui::CursorIcon::Grab)));
+        if preview.selected != Some(part) {
+            continue;
+        }
+        for corner in CORNERS {
+            let handle = egui::Rect::from_center_size(corner_of(rect, corner), egui::Vec2::splat(HANDLE_SIZE));
+            let id = id.with((corner.right, corner.bottom));
+            let cursor = if corner.right == corner.bottom {
+                egui::CursorIcon::ResizeNwSe
+            } else {
+                egui::CursorIcon::ResizeNeSw
+            };
+            let response = ui.interact(handle, id, egui::Sense::drag());
+            grabbed.push((part, Some(corner), response.on_hover_cursor(cursor)));
+        }
+    }
+
+    for (part, corner, response) in grabbed {
+        let Some(area) = preview.tiles[part].as_ref().map(|tile| tile.area) else {
+            continue;
+        };
+        let element = layout_part(layout, part);
+        if response.clicked() || response.drag_started() {
+            preview.selected = Some(part);
+        }
+        if response.drag_started() {
+            preview.drag = Some(Drag {
+                before: *element,
+                area,
+                moved: egui::Vec2::ZERO,
+                snapped: SnapLines::default(),
+            });
+        }
+        let Some(drag) = preview.drag.as_mut() else { continue };
+        if response.dragged() {
+            drag.moved += response.drag_delta() / scale;
+            match corner {
+                None => {
+                    let wanted = Area {
+                        x: area_within(drag.area.x, drag.moved.x, area.width, frame.0),
+                        y: area_within(drag.area.y, drag.moved.y, area.height, frame.1),
+                        ..area
+                    };
+                    let exact = ui.input(|input| input.modifiers.alt);
+                    let tolerance = if exact { 0.0 } else { SNAP_DISTANCE / scale };
+                    drag.snapped = element.move_to(wanted, frame, PARTS[part].1, tolerance as f64);
+                }
+                Some(corner) => {
+                    let start = on_screen(&drag.area, egui::Rect::ZERO, 1.0);
+                    let to = corner_of(start, corner) + drag.moved;
+                    element.resize(&drag.before, &drag.area, corner, (to.x as f64, to.y as f64), frame);
+                }
+            }
+        }
+        if response.drag_stopped() {
+            // Resizing measures from the corner that stayed put.
+            if corner.is_some() {
+                element.position = Position::of(&area, frame);
+            }
+            preview.drag = None;
+        }
+    }
+
+    let typing = ui.ctx().memory(|memory| memory.focused().is_some());
+    let Some((part, tile)) = preview
+        .selected
+        .and_then(|part| Some((part, preview.tiles[part].as_ref()?)))
+    else {
+        return;
+    };
+    if typing || preview.drag.is_some() {
+        return;
+    }
+    let (mut x, mut y, shift) = ui.input(|input| {
+        let pressed = |key| input.num_presses(key) as i32;
+        (
+            pressed(egui::Key::ArrowRight) - pressed(egui::Key::ArrowLeft),
+            pressed(egui::Key::ArrowDown) - pressed(egui::Key::ArrowUp),
+            input.modifiers.shift,
+        )
+    });
+    if (x, y) != (0, 0) {
+        // Parts sit on even pixels, so anything less wouldn't move them.
+        let step = (frame.1 as i32 / if shift { 100 } else { 1000 }).max(2);
+        (x, y) = (x * step, y * step);
+        let wanted = Area {
+            x: area_within(tile.area.x, x as f32, tile.area.width, frame.0),
+            y: area_within(tile.area.y, y as f32, tile.area.height, frame.1),
+            ..tile.area
+        };
+        layout_part(layout, part).move_to(wanted, frame, PARTS[part].1, 0.0);
+    }
+}
+
+/// `start` moved by `by`, without leaving the picture.
+fn area_within(start: i32, by: f32, size: i32, frame: u32) -> i32 {
+    (start + by.round() as i32).clamp(0, (frame as i32 - size).max(0))
+}
+
+/// The numbers behind the drag and drop, and the saved layouts.
+fn ui_layout_controls(
+    ui: &mut egui::Ui,
+    layout: &mut Layout,
+    selected: &mut Option<usize>,
+    presets: &mut LayoutPresets,
+) {
+    ui.weak("Drag the info box or the depth profile to move it, or its corners to resize it. Alt turns off snapping, the arrow keys move it in small steps.");
+    let part = selected.unwrap_or(0);
+    ui.horizontal(|ui| {
+        for (index, (name, _)) in PARTS.iter().enumerate() {
+            if ui.selectable_label(part == index, *name).clicked() {
+                *selected = Some(index);
+            }
+        }
+        ui.separator();
+        let (_, margin) = PARTS[part];
+        let element = layout_part(layout, part);
+        ui_position(ui, "editor", element, margin);
+        for (distance, name) in [(&mut element.position.x, "x"), (&mut element.position.y, "y")] {
+            let mut percent = *distance * 100.0;
+            let drag = egui::DragValue::new(&mut percent).speed(0.1).max_decimals(2);
+            if ui
+                .add(drag.prefix(format!("{name} ")).suffix("%").range(-100.0..=100.0))
+                .changed()
+            {
+                *distance = percent / 100.0;
+            }
+        }
+        ui_percent(ui, &mut element.scale, Element::SCALE, "Size").on_hover_text("Size");
+        let mut opacity = element.opacity * 100.0;
+        let slider = egui::Slider::new(&mut opacity, 0.0..=100.0).integer().suffix("%");
+        if ui.add(slider.text("background")).changed() {
+            element.opacity = opacity / 100.0;
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(*layout != Layout::default(), egui::Button::new("Reset layout"))
+            .clicked()
+        {
+            *layout = Layout::default();
+        }
+        ui.separator();
+        let current = presets.saved.iter().find(|(_, saved)| saved == layout);
+        egui::ComboBox::from_id_salt("layouts")
+            .selected_text(current.map_or("Saved layouts", |(name, _)| name))
+            .show_ui(ui, |ui| {
+                for (name, saved) in &presets.saved {
+                    if ui.selectable_label(saved == layout, name).clicked() {
+                        *layout = *saved;
+                        presets.name = name.clone();
+                    }
+                }
+                if presets.saved.is_empty() {
+                    ui.weak("None yet");
+                }
+            });
+        ui.add(
+            egui::TextEdit::singleline(&mut presets.name)
+                .hint_text("Name")
+                .desired_width(120.0),
+        );
+        let name = presets.name.trim().to_string();
+        if ui.add_enabled(!name.is_empty(), egui::Button::new("Save")).clicked() {
+            presets.save(name.clone(), *layout);
+        }
+        let exists = presets.saved.iter().any(|(saved, _)| *saved == name);
+        if ui.add_enabled(exists, egui::Button::new("Delete")).clicked() {
+            presets.saved.retain(|(saved, _)| *saved != name);
+        }
+    });
+}
+
+/// Layouts the user saved under a name, kept between sessions.
+#[derive(Default)]
+struct LayoutPresets {
+    saved: Vec<(String, Layout)>,
+    /// What's in the name field.
+    name: String,
+}
+
+impl LayoutPresets {
+    fn save(&mut self, name: String, layout: Layout) {
+        match self.saved.iter_mut().find(|(saved, _)| *saved == name) {
+            Some((_, saved)) => *saved = layout,
+            None => self.saved.push((name, layout)),
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let presets = self.saved.iter();
+        let presets =
+            presets.map(|(name, layout)| serde_json::json!({ "name": name, "layout": layout_to_json(layout) }));
+        serde_json::Value::from_iter(presets).to_string()
+    }
+
+    fn from_json(text: &str) -> Self {
+        let json: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        let presets = json.as_array().into_iter().flatten();
+        let saved = presets.filter_map(|preset| {
+            let name = preset["name"].as_str()?.to_string();
+            Some((name, layout_from_json(&preset["layout"])))
+        });
+        Self {
+            saved: saved.collect(),
+            name: String::new(),
+        }
+    }
+}
+
+/// A drop-down with the named positions.
+fn ui_position(ui: &mut egui::Ui, salt: &str, element: &mut Element, margin: (f64, f64)) {
     let at_usual_distance = |(_, _, horizontal, vertical)| Position::at(horizontal, vertical, margin);
     let current = element.position.named();
     let exact = element.position == at_usual_distance(current);
-    egui::ComboBox::from_id_salt((label, "position"))
+    egui::ComboBox::from_id_salt((salt, "position"))
         .width(95.0)
         .selected_text(if exact { current.1 } else { "Custom" })
         .show_ui(ui, |ui| {
@@ -1681,17 +1983,33 @@ fn ui_element(ui: &mut egui::Ui, label: &str, element: &mut Element, margin: (f6
                 ui.selectable_value(&mut element.position, at_usual_distance(position), position.1);
             }
         });
-    for (factor, allowed, hint) in [
-        (&mut element.scale, Element::SCALE, "Size"),
-        (&mut element.opacity, 0.0..=1.0, "How solid the background is"),
-    ] {
-        let mut percent = (*factor * 100.0).round();
-        let allowed = allowed.start() * 100.0..=allowed.end() * 100.0;
-        let drag = egui::DragValue::new(&mut percent).suffix("%").range(allowed);
-        if ui.add(drag).on_hover_text(hint).changed() {
-            *factor = percent / 100.0;
-        }
+}
+
+/// A factor, shown as a percentage.
+fn ui_percent(
+    ui: &mut egui::Ui,
+    factor: &mut f64,
+    allowed: std::ops::RangeInclusive<f64>,
+    name: &str,
+) -> egui::Response {
+    let mut percent = (*factor * 100.0).round();
+    let allowed = allowed.start() * 100.0..=allowed.end() * 100.0;
+    let drag = egui::DragValue::new(&mut percent).suffix("%").range(allowed);
+    let response = ui.add(drag.prefix(format!("{name} ")));
+    if response.changed() {
+        *factor = percent / 100.0;
     }
+    response
+}
+
+/// Position, size and background of one part of the overlay.
+fn ui_element(ui: &mut egui::Ui, part: usize, layout: &mut Layout) {
+    let (name, margin) = PARTS[part];
+    let element = layout_part(layout, part);
+    ui.label(format!("{name}:"));
+    ui_position(ui, name, element, margin);
+    ui_percent(ui, &mut element.scale, Element::SCALE, "Size");
+    ui_percent(ui, &mut element.opacity, 0.0..=1.0, "Background").on_hover_text("How solid the background is");
 }
 
 fn run_worker(
@@ -1843,6 +2161,152 @@ mod tests {
         let missing = |line: &String| line.contains("video not found") && line.contains("b.mp4");
         assert!(other.log_lines.iter().any(missing), "{:?}", other.log_lines);
         assert_eq!(other.entries.len(), 2);
+    }
+
+    /// Drives the preview window with a mouse and a keyboard that aren't there.
+    #[test]
+    fn the_overlay_is_edited_by_dragging_it() {
+        let dir = make_test_dir("editor");
+        let csv_path = dir.join("dive.csv");
+        std::fs::write(&csv_path, "sample time (min),sample depth (m)\n0:00,1.0\n1:00,2.0\n").unwrap();
+        let video = dir.join("big.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=gray:s=1920x1080:d=0.2"])
+            .arg(&video)
+            .status();
+        assert!(status.unwrap().success());
+        let mut app = app_with(&csv_path, &[(&video, "0:10")]);
+        app.settings.options.graph = Some(app.settings.graph_style);
+        let ctx = egui::Context::default();
+        app.render_preview(0, &ctx);
+
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut picture = egui::Rect::NOTHING;
+            let output = ctx.run_ui(input, |ui| app.ui_preview_window(ui.ctx()));
+            let wanted = app.preview.as_ref().unwrap().picture.id();
+            for shape in output.shapes {
+                let is_picture = matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == wanted);
+                if is_picture || shape.shape.texture_id() == wanted {
+                    picture = shape.shape.visual_bounding_rect();
+                }
+            }
+            picture
+        };
+        for _ in 0..3 {
+            frame(&mut app, Vec::new());
+        }
+        let picture = frame(&mut app, Vec::new());
+        assert!(picture.width() > 300.0, "{picture:?}");
+        let scale = picture.width() / 1920.0;
+
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let drag = |frame: &mut dyn FnMut(&mut App, Vec<egui::Event>) -> egui::Rect,
+                    app: &mut App,
+                    from: egui::Pos2,
+                    to: egui::Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(from)]);
+            frame(app, vec![button(from, true)]);
+            for step in 1..=5 {
+                let pos = from + (to - from) * (step as f32 / 5.0);
+                frame(app, vec![egui::Event::PointerMoved(pos)]);
+            }
+            frame(app, vec![button(to, false)]);
+            frame(app, Vec::new());
+        };
+        let shown = |app: &App, part: usize| {
+            let area = app.preview.as_ref().unwrap().tiles[part].as_ref().unwrap().area;
+            (area, on_screen(&area, picture, scale))
+        };
+
+        // Almost into the top right corner, where it snaps to the margins.
+        let (_, rect) = shown(&app, 0);
+        let target = egui::pos2(picture.right() - 0.04 * picture.width() - 4.0, rect.top() + 4.0);
+        drag(
+            &mut frame,
+            &mut app,
+            rect.center(),
+            rect.center() + (target - rect.right_top()),
+        );
+        let layout = app.settings.options.look.layout;
+        assert_eq!(layout.info.position.name(), "top-right:4,6");
+        assert_eq!(layout.graph, Layout::default().graph);
+        assert_eq!(app.preview.as_ref().unwrap().selected, Some(0));
+
+        // Twice as big, by its lower left corner.
+        let (before, rect) = shown(&app, 0);
+        let corner = rect.left_bottom();
+        drag(
+            &mut frame,
+            &mut app,
+            corner,
+            corner + egui::vec2(-rect.width(), rect.height()),
+        );
+        let (after, _) = shown(&app, 0);
+        let info = app.settings.options.look.layout.info;
+        assert!((info.scale - 2.0).abs() < 0.03, "{}", info.scale);
+        assert!((before.x + before.width - after.x - after.width).abs() <= 2);
+        assert_eq!(info.position.named().0, "top-right");
+
+        // The depth profile to somewhere in between, then a step to the right.
+        let (_, rect) = shown(&app, 1);
+        drag(
+            &mut frame,
+            &mut app,
+            rect.center(),
+            rect.center() + egui::vec2(100.0, -60.0),
+        );
+        let (dragged, _) = shown(&app, 1);
+        assert!((dragged.x as f32 - 76.0 - 100.0 / scale).abs() < 4.0, "{dragged:?}");
+        let key = egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![key]);
+        frame(&mut app, Vec::new());
+        assert_eq!(shown(&app, 1).0.x, dragged.x + 2);
+
+        // Nothing of it in subtitle mode.
+        app.settings.options.mode = OutputMode::Subtitles;
+        let before = app.settings.options.look.layout;
+        let (_, rect) = shown(&app, 1);
+        drag(
+            &mut frame,
+            &mut app,
+            rect.center(),
+            rect.center() + egui::vec2(50.0, 50.0),
+        );
+        assert_eq!(app.settings.options.look.layout, before);
+    }
+
+    #[test]
+    fn saved_layouts_come_back() {
+        let mut presets = LayoutPresets::default();
+        let mut layout = Layout::default();
+        presets.save("plain".to_string(), layout);
+        layout.info.scale = 1.4;
+        presets.save("big".to_string(), layout);
+        layout.info.opacity = 0.0;
+        presets.save("big".to_string(), layout);
+        let read = LayoutPresets::from_json(&presets.to_json());
+        assert_eq!(read.saved, presets.saved);
+        assert_eq!(read.saved.len(), 2);
+        assert!(LayoutPresets::from_json("{broken").saved.is_empty());
     }
 
     #[test]

@@ -101,7 +101,7 @@ impl Settings {
 }
 
 /// Size and opacity are percentages, as everywhere the user sees them.
-fn layout_to_json(layout: &Layout) -> Value {
+pub fn layout_to_json(layout: &Layout) -> Value {
     let element = |element: &Element| {
         json!({
             "position": element.position.name(),
@@ -110,6 +110,11 @@ fn layout_to_json(layout: &Layout) -> Value {
         })
     };
     json!({ "info": element(&layout.info), "graph": element(&layout.graph) })
+}
+
+/// The reverse of `layout_to_json`, with defaults for whatever can't be used.
+pub fn layout_from_json(json: &Value) -> Layout {
+    Settings::from_json(&json!({ "layout": json })).0.options.look.layout
 }
 
 /// A percentage within what's allowed, as a factor.

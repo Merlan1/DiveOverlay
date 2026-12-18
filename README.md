@@ -78,6 +78,8 @@ If a clip can't be processed, the log says why and the run goes on with the next
 
 ![The sync preview: the dive computer in the frame reads 0:35, the same as the CSV sync field and the overlay](screenshots/sync-preview.jpg)
 
+The same window is where you arrange the overlay: drag the info box or the depth profile to move it and its corners to resize it. It snaps to the margins and the middle (hold Alt to turn that off), the arrow keys move it in small steps, and you can save layouts under a name. What you see is what the video gets. Subtitles are placed by the video player, so there is nothing to arrange in that mode.
+
 With several clips:
 
 - **Combine each dive's clips into one video** — same behavior as `--merge-output` below: clips are sorted by dive time, joined back-to-back, and only the combined file is kept. With several dives, each gets its own file with the log's name appended (`day_Dive1.mp4`).

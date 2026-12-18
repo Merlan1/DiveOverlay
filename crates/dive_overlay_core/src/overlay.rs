@@ -191,6 +191,9 @@ fn cubic_hermite(t: f64, prev: Option<(f64, f64)>, p0: (f64, f64), p1: (f64, f64
 pub struct OverlayCache {
     tile: Option<CachedTile>,
     graph: Option<CachedGraph>,
+    /// Counts renderings, so that a frontend showing the tiles itself knows
+    /// which ones are new.
+    renderings: u64,
 }
 
 struct CachedTile {
@@ -199,6 +202,7 @@ struct CachedTile {
     /// reused at another. Where the tile goes isn't: moving it changes nothing
     /// about the picture in it.
     metrics: OverlayMetrics,
+    rendering: u64,
     image: RgbaImage,
     /// The same tile converted for planar 4:2:0 compositing, built on first
     /// use and kept for as long as `image` is. This is what makes the YUV
@@ -214,6 +218,7 @@ struct CachedTile {
 /// has no equally cheap stand-in: its picture depends on every plotted point.
 struct CachedGraph {
     plan: GraphPlan,
+    rendering: u64,
     image: RgbaImage,
     /// Built on first use and kept as long as `image` is, tagged with the
     /// range it was built for -- exactly as `CachedTile::yuv` is.
@@ -282,7 +287,7 @@ impl OverlayMetrics {
 /// (alpha baked in) with opaque text drawn on top. The tile carries its own
 /// alpha channel so it can be composited onto any frame later without
 /// redoing font/text work.
-fn render_tile(lines: &[String], metrics: &OverlayMetrics) -> CachedTile {
+fn render_tile(lines: &[String], metrics: &OverlayMetrics, rendering: u64) -> CachedTile {
     let padding = metrics.padding;
     let scale = metrics.font;
     let font = font();
@@ -315,6 +320,7 @@ fn render_tile(lines: &[String], metrics: &OverlayMetrics) -> CachedTile {
     CachedTile {
         lines: lines.to_vec(),
         metrics: *metrics,
+        rendering,
         image: tile,
         yuv: None,
     }
@@ -935,7 +941,8 @@ impl OverlayCache {
             let metrics = OverlayMetrics::for_frame(h, &look.layout.info);
             let current = matches!(&self.tile, Some(tile) if tile.metrics == metrics && tile.lines == lines);
             if !current {
-                self.tile = Some(render_tile(lines, &metrics));
+                self.renderings += 1;
+                self.tile = Some(render_tile(lines, &metrics, self.renderings));
             }
         }
 
@@ -944,7 +951,13 @@ impl OverlayCache {
             Some(plan) if matches!(&self.graph, Some(cached) if cached.plan == plan) => {}
             Some(plan) => {
                 let image = render_graph_tile(&plan);
-                self.graph = Some(CachedGraph { plan, image, yuv: None });
+                self.renderings += 1;
+                self.graph = Some(CachedGraph {
+                    plan,
+                    image,
+                    rendering: self.renderings,
+                    yuv: None,
+                });
             }
         }
 
@@ -955,7 +968,41 @@ impl OverlayCache {
     }
 }
 
-/// Draws the overlay onto a packed-RGB frame (the GUI's preview).
+/// A part of the overlay, ready to be shown on top of the picture.
+pub struct Tile<'a> {
+    pub area: Area,
+    pub image: &'a RgbaImage,
+    /// Differs from before if the image does.
+    pub rendering: u64,
+}
+
+impl OverlayCache {
+    /// The info box and the graph by themselves, exactly as `draw` would put
+    /// them on a picture of this size. A frontend that keeps them apart can
+    /// move them without redrawing the picture.
+    pub fn tiles(
+        &mut self,
+        lines: &[String],
+        graph: Option<Graph>,
+        look: &Look,
+        frame: (u32, u32),
+    ) -> [Option<Tile<'_>>; 2] {
+        let drawn = self.prepare(lines, graph, look, frame.0, frame.1);
+        let info = self.tile.as_ref().zip(drawn.info).map(|(tile, area)| Tile {
+            area,
+            image: &tile.image,
+            rendering: tile.rendering,
+        });
+        let graph = self.graph.as_ref().zip(drawn.graph).map(|(graph, area)| Tile {
+            area,
+            image: &graph.image,
+            rendering: graph.rendering,
+        });
+        [info, graph]
+    }
+}
+
+/// Draws the overlay onto a packed-RGB frame.
 pub fn draw(
     img: &mut RgbImage,
     lines: &[String],
