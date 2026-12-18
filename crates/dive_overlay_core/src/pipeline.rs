@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
@@ -926,6 +927,50 @@ fn spawn_encoder(
     })
 }
 
+/// One being decoded, one drawn on and one encoded, plus one to even things
+/// out. A 5.3K frame takes 24 MB.
+const FRAMES_IN_FLIGHT: usize = 4;
+
+/// Fills buffers with the decoder's frames, until it has no more or there are
+/// no more buffers to fill.
+fn spawn_frame_reader(
+    mut stdout: ChildStdout,
+    to_fill: Receiver<Vec<u8>>,
+    filled: Sender<Vec<u8>>,
+) -> JoinHandle<std::io::Result<()>> {
+    thread::spawn(move || {
+        for mut buf in to_fill {
+            match stdout.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+            if filled.send(buf).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Feeds the encoder, handing the buffers back once they're written. Closes
+/// its stdin at the end: ffmpeg waits forever for more frames otherwise, and
+/// never finishes the file.
+fn spawn_frame_writer(
+    mut stdin: ChildStdin,
+    to_write: Receiver<Vec<u8>>,
+    free: Sender<Vec<u8>>,
+) -> JoinHandle<std::io::Result<()>> {
+    thread::spawn(move || {
+        for frame in to_write {
+            write_frame(&mut stdin, &frame)?;
+            // The reader is done first at the end of the clip.
+            let _ = free.send(frame);
+        }
+        Ok(())
+    })
+}
+
 /// Decodes every frame of `job.video_path`, overlays dive telemetry looked
 /// up at that frame's dive-elapsed-second, and encodes the result (with the
 /// original audio muxed back in) to `job.output_path`. Returns `Ok(true)` if
@@ -1002,29 +1047,33 @@ pub fn process_clip(
     };
     let start_sec = job.dive_start_sec + excerpt.map_or(0.0, |excerpt| excerpt.start_sec);
 
-    let mut buf = vec![0u8; frame_size];
     let mut frame_idx: u64 = 0;
     let mut cancelled = false;
     let mut overlay_cache = OverlayCache::new();
     progress(0, total_estimate);
 
-    loop {
+    // Reading, drawing and writing each wait for a different process most of
+    // the time, so they run side by side. The buffers go round in a circle:
+    // there are only `FRAMES_IN_FLIGHT` of them, which bounds the memory, and
+    // every channel keeps the frames in order.
+    let (free, to_fill) = channel();
+    let (filled, to_draw) = channel();
+    let (drawn, to_write) = channel();
+    for _ in 0..FRAMES_IN_FLIGHT {
+        let _ = free.send(vec![0u8; frame_size]);
+    }
+    let reader = spawn_frame_reader(decoder.stdout, to_fill, filled);
+    let stdin = encoder.stdin.take().expect("not taken yet");
+    let writer = spawn_frame_writer(stdin, to_write, free);
+
+    // Ends when the reader does: at the end of the clip, or because the writer
+    // failed and no more buffers come back.
+    for buf in to_draw {
         if stop_flag.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
-
-        match decoder.stdout.read_exact(&mut buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => {
-                let _ = decoder.child.kill();
-                let _ = encoder.child.kill();
-                return Err(CoreError::Ffmpeg(format!("Error reading frames: {e}")));
-            }
-        }
-
-        let mut img = Yuv420Frame::from_raw(out_width, out_height, std::mem::take(&mut buf))
+        let mut img = Yuv420Frame::from_raw(out_width, out_height, buf)
             .ok_or_else(|| CoreError::Ffmpeg("Invalid frame size".to_string()))?;
 
         let dive_sec = start_sec + frame_idx as f64 / info.fps;
@@ -1045,31 +1094,32 @@ pub fn process_clip(
         });
         draw_yuv(&mut img, &lines, graph, &options.look, range, &mut overlay_cache);
 
-        if let Some(stdin) = encoder.stdin.as_mut() {
-            if let Err(e) = write_frame(stdin, img.as_raw()) {
-                // Almost always a broken pipe because the encoder died (bad
-                // codec, unwritable output, ...): its stderr holds the real
-                // reason, so surface that instead of just "broken pipe".
-                let _ = decoder.child.kill();
-                let _ = decoder.child.wait();
-                encoder.stdin.take();
-                let status = encoder.child.wait();
-                let stderr_text = finish_stderr(encoder.stderr, "ffmpeg-encode", false);
-                return Err(match status {
-                    Ok(status) if !status.success() => ffmpeg_failure("Encoder", status, &stderr_text),
-                    _ if !stderr_text.is_empty() => {
-                        CoreError::Ffmpeg(format!("Error writing frames: {e}\n{stderr_text}"))
-                    }
-                    _ => CoreError::Ffmpeg(format!("Error writing frames: {e}")),
-                });
-            }
+        if drawn.send(img.into_raw()).is_err() {
+            break;
         }
-
-        buf = img.into_raw();
         frame_idx += 1;
         if frame_idx.is_multiple_of(10) {
             progress(frame_idx, total_estimate);
         }
+    }
+
+    // Lets the writer finish what's queued and close the encoder's stdin, which
+    // is how ffmpeg learns that the video is complete.
+    drop(drawn);
+    let written = writer.join().expect("the frame writer doesn't panic");
+    if let Err(e) = written {
+        // Almost always a broken pipe because the encoder died (bad
+        // codec, unwritable output, ...): its stderr holds the real
+        // reason, so surface that instead of just "broken pipe".
+        let _ = decoder.child.kill();
+        let _ = decoder.child.wait();
+        let status = encoder.child.wait();
+        let stderr_text = finish_stderr(encoder.stderr, "ffmpeg-encode", false);
+        return Err(match status {
+            Ok(status) if !status.success() => ffmpeg_failure("Encoder", status, &stderr_text),
+            _ if !stderr_text.is_empty() => CoreError::Ffmpeg(format!("Error writing frames: {e}\n{stderr_text}")),
+            _ => CoreError::Ffmpeg(format!("Error writing frames: {e}")),
+        });
     }
 
     // The decode process should already be at EOF in the normal case; kill
@@ -1077,15 +1127,17 @@ pub fn process_clip(
     let _ = decoder.child.kill();
     // That may only hit a launcher, which is what Chocolatey installs as
     // `ffmpeg`. The real one then lives on until it can't write any more, and
-    // waiting for its stderr to end would take forever.
-    drop(decoder.stdout);
+    // waiting for its stderr to end would take forever. So the reader has to
+    // end first, which closes the pipe.
     let decoder_status = decoder.child.wait();
+    let read = reader.join().expect("the frame reader doesn't panic");
+    if let (Err(e), false) = (read, cancelled) {
+        let _ = encoder.child.kill();
+        return Err(CoreError::Ffmpeg(format!("Error reading frames: {e}")));
+    }
     let decoder_ok = cancelled || decoder_status.as_ref().map(|s| s.success()).unwrap_or(false);
     let decoder_stderr = finish_stderr(decoder.stderr, "ffmpeg-decode", decoder_ok);
 
-    // Dropping the encoder's stdin lets ffmpeg see EOF and finalize the mp4
-    // (moov atom etc.) -- keeping the handle alive here is a common hang cause.
-    encoder.stdin.take();
     let status = encoder
         .child
         .wait()
