@@ -33,6 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup component add rustfmt clippy
+      # Compiled dependencies. Pinned to a commit, as this workflow may write
+      # releases. Every job gets a cache of its own.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
       - name: Install ffmpeg
@@ -50,6 +53,7 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         env:
           # Without the C runtime built in, the programs would need the
