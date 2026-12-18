@@ -49,10 +49,16 @@ pub fn build_overlay_lines(
             if field == Field::Time {
                 continue;
             }
-            let value = if interpolate {
-                interpolated_value(samples, times, dive_sec, idx, field, units)
-            } else {
-                last_known_value(&samples[..=idx], field, units)
+            let value = match field {
+                Field::MaxDepth => max_depth_so_far(samples, times, dive_sec, idx, interpolate)
+                    .and_then(|depth| format_field_value(field, depth, units)),
+                Field::Rate => {
+                    ascent_rate(samples, times, dive_sec).and_then(|rate| format_field_value(field, rate, units))
+                }
+                // Nothing to interpolate between two gases or stops.
+                Field::Deco | Field::Gas => last_known_value(&samples[..=idx], field, units),
+                _ if interpolate => interpolated_value(samples, times, dive_sec, idx, field, units),
+                _ => last_known_value(&samples[..=idx], field, units),
             };
             if let Some(value) = value {
                 lines.push(value);
@@ -64,6 +70,36 @@ pub fn build_overlay_lines(
         lines.push("No data".to_string());
     }
     lines
+}
+
+/// The deepest point up to sample `idx`. When the depth is interpolated, the
+/// way to the next sample counts too, or it would show more than the maximum.
+fn max_depth_so_far(
+    samples: &[DiveSample],
+    times: &[f64],
+    dive_sec: f64,
+    idx: usize,
+    interpolate: bool,
+) -> Option<f64> {
+    let now = interpolate.then(|| depth_on_curve(samples, times, dive_sec)).flatten();
+    let logged = samples[..=idx].iter().filter_map(|sample| sample.depth_m);
+    logged.chain(now).reduce(f64::max)
+}
+
+/// The ascent rate in m/min, averaged over the seconds around `dive_sec`:
+/// depth is logged in steps of 0.1 m, so from one sample to the next it jumps.
+fn ascent_rate(samples: &[DiveSample], times: &[f64], dive_sec: f64) -> Option<f64> {
+    const EACH_WAY_SEC: f64 = 10.0;
+    let with_depth = |sample: &&DiveSample| sample.depth_m.is_some();
+    let first = samples.iter().find(with_depth)?.elapsed_sec;
+    let last = samples.iter().rev().find(with_depth)?.elapsed_sec;
+    if !(first..=last).contains(&dive_sec) {
+        return None;
+    }
+    let from = (dive_sec - EACH_WAY_SEC).max(first);
+    let to = (dive_sec + EACH_WAY_SEC).min(last);
+    let risen = depth_on_curve(samples, times, from)? - depth_on_curve(samples, times, to)?;
+    (to > from).then(|| risen / (to - from) * 60.0)
 }
 
 /// Fields like temperature aren't logged every sample, so walk backward from
@@ -1186,6 +1222,7 @@ mod tests {
             temp_c: None,
             pressure_bar: None,
             heart_rate: None,
+            ..Default::default()
         }
     }
 
@@ -1604,6 +1641,23 @@ mod tests {
         assert_eq!((plan.min_label.as_str(), plan.max_label.as_str()), ("0ft", "66ft"));
         let lines = build_overlay_lines(&[Field::Depth], &samples, &times, 1000.0, false, look.units);
         assert_eq!(lines, ["Depth: 66 ft"]);
+    }
+
+    #[test]
+    fn max_depth_and_rate_follow_the_profile() {
+        let (samples, times) = v_shaped_dive();
+        let lines = |sec, interpolate| {
+            let fields = [Field::MaxDepth, Field::Rate];
+            build_overlay_lines(&fields, &samples, &times, sec, interpolate, UnitSystem::Metric)
+        };
+        // 0.02 m/s each way, which is 1.2 m/min.
+        assert_eq!(lines(505.0, false), ["Max: 10.0 m", "Descent: 1 m/min"]);
+        assert_eq!(lines(505.0, true), ["Max: 10.1 m", "Descent: 1 m/min"]);
+        assert_eq!(lines(1000.0, false), ["Max: 20.0 m", "Rate: 0 m/min"]);
+        assert_eq!(lines(1900.0, true), ["Max: 20.0 m", "Ascent: 1 m/min"]);
+        // At the very edges it averages over what there is.
+        assert_eq!(lines(2000.0, false), ["Max: 20.0 m", "Ascent: 1 m/min"]);
+        assert_eq!(lines(2010.0, false), ["Max: 20.0 m"]);
     }
 
     #[test]

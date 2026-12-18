@@ -4,13 +4,69 @@ use chrono::{DateTime, Utc};
 
 use crate::units::UnitSystem;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct DiveSample {
     pub elapsed_sec: f64,
     pub depth_m: Option<f64>,
     pub temp_c: Option<f64>,
     pub pressure_bar: Option<f64>,
     pub heart_rate: Option<f64>,
+    pub deco: Option<Deco>,
+    /// The gas breathed from here on.
+    pub gas: Option<Gas>,
+}
+
+/// What the dive computer said about decompression.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Deco {
+    /// How long the diver could stay without needing a stop.
+    NoStop { sec: f64 },
+    /// The next stop, and for how long if that was logged.
+    Stop { depth_m: f64, sec: Option<f64> },
+}
+
+impl Deco {
+    fn describe(self, units: UnitSystem) -> String {
+        match self {
+            Deco::NoStop { sec } => format!("NDL: {:.0} min", (sec / 60.0).floor()),
+            Deco::Stop { depth_m, sec } => {
+                let (depth, unit) = units.depth(depth_m);
+                let depth = depth.trim_end_matches(".0");
+                let time = sec.map_or(String::new(), |sec| format!(", {:.0} min", (sec / 60.0).ceil()));
+                format!("Deco: {depth} {unit}{time}")
+            }
+        }
+    }
+}
+
+/// A breathing gas, in percent. The rest is nitrogen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gas {
+    pub oxygen: u8,
+    pub helium: u8,
+}
+
+impl Gas {
+    pub const AIR: Gas = Gas { oxygen: 21, helium: 0 };
+
+    /// From fractions of 1, unless they can't be a breathing gas.
+    pub fn from_fractions(oxygen: f64, helium: f64) -> Option<Gas> {
+        let possible = oxygen > 0.0 && helium >= 0.0 && oxygen + helium <= 1.005;
+        possible.then(|| Gas {
+            oxygen: (oxygen * 100.0).round() as u8,
+            helium: (helium * 100.0).round() as u8,
+        })
+    }
+
+    fn describe(self) -> String {
+        let name = match self {
+            Gas::AIR => "Air".to_string(),
+            Gas { oxygen: 100, .. } => "Oxygen".to_string(),
+            Gas { oxygen, helium: 0 } => format!("Nitrox {oxygen}"),
+            Gas { oxygen, helium } => format!("Trimix {oxygen}/{helium}"),
+        };
+        format!("Gas: {name}")
+    }
 }
 
 /// One clip to process.
@@ -37,13 +93,31 @@ pub enum Field {
     Temp,
     Pressure,
     Hr,
+    /// The deepest point so far.
+    MaxDepth,
+    /// How fast the diver goes up or down.
+    Rate,
+    Deco,
+    Gas,
 }
 
 /// Sorted to match the original Python's `sorted(allowed)` in error messages.
-pub const ALLOWED_FIELD_NAMES: [&str; 5] = ["depth", "hr", "pressure", "temp", "time"];
+pub const ALLOWED_FIELD_NAMES: [&str; 9] = [
+    "deco", "depth", "gas", "hr", "maxdepth", "pressure", "rate", "temp", "time",
+];
 
 /// Every field, in display order.
-pub const FIELDS: [Field; 5] = [Field::Time, Field::Depth, Field::Temp, Field::Pressure, Field::Hr];
+pub const FIELDS: [Field; 9] = [
+    Field::Time,
+    Field::Depth,
+    Field::MaxDepth,
+    Field::Rate,
+    Field::Temp,
+    Field::Pressure,
+    Field::Deco,
+    Field::Gas,
+    Field::Hr,
+];
 
 /// What is shown unless the user chose otherwise.
 pub const DEFAULT_FIELDS: [Field; 5] = [Field::Time, Field::Depth, Field::Temp, Field::Pressure, Field::Hr];
@@ -56,6 +130,10 @@ impl Field {
             "temp" => Some(Field::Temp),
             "pressure" => Some(Field::Pressure),
             "hr" => Some(Field::Hr),
+            "maxdepth" => Some(Field::MaxDepth),
+            "rate" => Some(Field::Rate),
+            "deco" => Some(Field::Deco),
+            "gas" => Some(Field::Gas),
             _ => None,
         }
     }
@@ -68,6 +146,10 @@ impl Field {
             Field::Temp => "Temperature",
             Field::Pressure => "Tank pressure",
             Field::Hr => "Heart rate",
+            Field::MaxDepth => "Max depth",
+            Field::Rate => "Ascent rate",
+            Field::Deco => "NDL / deco",
+            Field::Gas => "Gas",
         }
     }
 
@@ -78,17 +160,20 @@ impl Field {
             Field::Temp => "temp",
             Field::Pressure => "pressure",
             Field::Hr => "hr",
+            Field::MaxDepth => "maxdepth",
+            Field::Rate => "rate",
+            Field::Deco => "deco",
+            Field::Gas => "gas",
         }
     }
 }
 
 /// Raw numeric measurement of `sample` for `field`, or `None` if that
-/// sample doesn't have it (or for `Field::Time`, which has no per-sample
-/// value). Shared by `value_for_field` and the interpolated lookup in
+/// sample doesn't have it (or for a field that has no per-sample number). Shared by `value_for_field` and the interpolated lookup in
 /// `overlay.rs`, so both paths read the same underlying number.
 pub fn field_raw_value(sample: &DiveSample, field: Field) -> Option<f64> {
     match field {
-        Field::Time => None,
+        Field::Time | Field::MaxDepth | Field::Rate | Field::Deco | Field::Gas => None,
         Field::Depth => sample.depth_m,
         Field::Temp => sample.temp_c,
         Field::Pressure => sample.pressure_bar,
@@ -101,7 +186,12 @@ pub fn field_raw_value(sample: &DiveSample, field: Field) -> Option<f64> {
 /// value can be formatted identically to a carried-forward one.
 pub fn format_field_value(field: Field, value: f64, units: UnitSystem) -> Option<String> {
     match field {
-        Field::Time => None,
+        Field::Time | Field::Deco | Field::Gas => None,
+        Field::MaxDepth => {
+            let (depth, unit) = units.depth(value);
+            Some(format!("Max: {depth} {unit}"))
+        }
+        Field::Rate => Some(units.rate(value)),
         Field::Depth => {
             let (depth, unit) = units.depth(value);
             Some(format!("Depth: {depth} {unit}"))
@@ -113,9 +203,42 @@ pub fn format_field_value(field: Field, value: f64, units: UnitSystem) -> Option
 }
 
 /// Formats a single field's value for display. Returns `None` when the
-/// sample lacks that measurement, or for `Field::Time` (whose display line
-/// is built by the caller from the dive-elapsed-second, not from a
-/// per-sample value).
+/// sample lacks that measurement, or for a field that isn't a single
+/// sample's (`build_overlay_lines` makes those).
 pub fn value_for_field(sample: &DiveSample, field: Field, units: UnitSystem) -> Option<String> {
-    field_raw_value(sample, field).and_then(|v| format_field_value(field, v, units))
+    match field {
+        Field::Deco => sample.deco.map(|deco| deco.describe(units)),
+        Field::Gas => sample.gas.map(Gas::describe),
+        _ => field_raw_value(sample, field).and_then(|v| format_field_value(field, v, units)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_field_has_a_name_that_is_listed() {
+        let mut names = FIELDS.map(|field| field.as_str());
+        for field in FIELDS {
+            assert_eq!(Field::parse(field.as_str()), Some(field));
+        }
+        names.sort();
+        assert_eq!(names, ALLOWED_FIELD_NAMES);
+    }
+
+    #[test]
+    fn gases_and_stops_read_like_on_a_dive_computer() {
+        let gas = |oxygen, helium| Gas::from_fractions(oxygen, helium).map(Gas::describe);
+        assert_eq!(gas(0.209, 0.0).unwrap(), "Gas: Air");
+        assert_eq!(gas(0.32, 0.0).unwrap(), "Gas: Nitrox 32");
+        assert_eq!(gas(0.18, 0.45).unwrap(), "Gas: Trimix 18/45");
+        assert_eq!(gas(1.0, 0.0).unwrap(), "Gas: Oxygen");
+        assert_eq!(gas(32.0, 0.0), None);
+        let deco = |deco: Deco| deco.describe(UnitSystem::Metric);
+        assert_eq!(deco(Deco::NoStop { sec: 2759.0 }), "NDL: 45 min");
+        let stop = |sec| Deco::Stop { depth_m: 6.0, sec };
+        assert_eq!(deco(stop(Some(121.0))), "Deco: 6 m, 3 min");
+        assert_eq!(stop(None).describe(UnitSystem::Imperial), "Deco: 20 ft");
+    }
 }

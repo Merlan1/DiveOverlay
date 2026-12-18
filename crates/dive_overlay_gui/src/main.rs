@@ -395,7 +395,7 @@ impl App {
             }
         });
         let options = &mut self.settings.options;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Show:");
             for field in FIELDS {
                 let mut shown = options.fields.contains(&field);

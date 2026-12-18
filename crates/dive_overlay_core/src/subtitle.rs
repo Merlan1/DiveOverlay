@@ -141,6 +141,7 @@ mod tests {
             temp_c: None,
             pressure_bar: None,
             heart_rate: None,
+            ..Default::default()
         }
     }
 

@@ -6,10 +6,12 @@ use chrono::NaiveDateTime;
 
 use crate::error::CoreError;
 use crate::import::load_dives;
-use crate::model::{DiveSample, Field, ALLOWED_FIELD_NAMES};
+use crate::model::{Deco, DiveSample, Field, ALLOWED_FIELD_NAMES};
 use crate::units::{fahrenheit_to_celsius, feet_to_meters, psi_to_bar, UnitSystem};
 
-const COLUMN_MAP_KEYS: [&str; 8] = ["time", "depth", "temp", "pressure", "hr", "date", "clock", "units"];
+const COLUMN_MAP_KEYS: [&str; 9] = [
+    "time", "depth", "temp", "pressure", "hr", "ndl", "date", "clock", "units",
+];
 
 pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
@@ -194,6 +196,18 @@ fn find_column_index_excluding(headers: &[String], candidates: &[&str], exclude:
             find_column_index(&masked, candidates)
         }
     }
+}
+
+const NDL_HEADERS: [&str; 5] = ["ndl", "sample ndl", "no deco", "no deco time", "no decompression limit"];
+
+/// A no-stop time: `mm:ss`, or a plain number of minutes.
+fn parse_ndl(text: &str) -> Option<Deco> {
+    let sec = if text.contains(':') {
+        parse_duration_to_seconds(text.trim().trim_matches('"')).ok()?
+    } else {
+        parse_optional_float(Some(text))? * 60.0
+    };
+    (sec >= 0.0).then_some(Deco::NoStop { sec })
 }
 
 const ELAPSED_TIME_CANDIDATES: [&str; 3] = ["sample time (min)", "sample time", "time"];
@@ -475,6 +489,14 @@ pub fn load_dives_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>)
         )
     });
 
+    // Only by its full name: three letters turn up inside other words.
+    let ndl_idx = resolve_from_map(column_map, &headers, "ndl")?.or_else(|| {
+        headers.iter().position(|header| {
+            let header = header.to_lowercase();
+            NDL_HEADERS.contains(&header.trim_end_matches("(min)").trim())
+        })
+    });
+
     let time_idx = time_idx.ok_or(CoreError::MissingTimeColumn)?;
     let depth_idx = depth_idx.ok_or(CoreError::MissingDepthColumn)?;
 
@@ -503,6 +525,8 @@ pub fn load_dives_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>)
                 .and_then(|i| parse_optional_float(record.get(i)))
                 .map(pressure_to_bar),
             heart_rate: hr_idx.and_then(|i| parse_optional_float(record.get(i))),
+            deco: ndl_idx.and_then(|i| parse_ndl(record.get(i)?)),
+            gas: None,
         };
 
         let cell = |idx: Option<usize>| {
@@ -802,6 +826,18 @@ mod tests {
         map.insert("depth".to_string(), "sample depth (m)".to_string());
         let samples = load_samples(&dive_csv_path(), &map).unwrap();
         assert!(!samples.is_empty());
+    }
+
+    #[test]
+    fn reads_the_no_stop_time() {
+        let ndl = |csv: &str| load_samples_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap()[0].deco;
+        assert_eq!(
+            ndl("time,depth,NDL (min)\n1,2,45\n"),
+            Some(Deco::NoStop { sec: 2700.0 })
+        );
+        assert_eq!(ndl("time,depth,ndl\n1,2,45:30\n"), Some(Deco::NoStop { sec: 2730.0 }));
+        assert_eq!(ndl("time,depth,ndl\n1,2,\n"), None);
+        assert_eq!(ndl("time,depth,handling\n1,2,45\n"), None);
     }
 
     #[test]

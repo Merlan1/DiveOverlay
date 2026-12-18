@@ -177,7 +177,7 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--dry-run` | Only show what would be done |
 | `--output out.mp4` | Custom output filename |
 | `--fields time,depth,temp,pressure,hr` | Which values are displayed |
-| `--column-map time=TIME,depth=Depth` | Manual CSV column mapping (keys: `time`, `depth`, `temp`, `pressure`, `hr`, plus `date`/`clock` for the wall-clock columns). `units=imperial` says the CSV's numbers are in ft, F and psi |
+| `--column-map time=TIME,depth=Depth` | Manual CSV column mapping (keys: `time`, `depth`, `temp`, `pressure`, `hr`, `ndl`, plus `date`/`clock` for the wall-clock columns). `units=imperial` says the CSV's numbers are in ft, F and psi |
 | `--units metric\|imperial` | Units shown in the info box, the subtitles and the depth graph, default `metric` |
 | `--clip "video\|video_sync\|csv_sync[\|out]"` | Repeatable, for multi-clip jobs |
 | `--merge-output dive_full.mp4` | Combine every clip into this one dive video, see above |
@@ -192,7 +192,17 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--mode overlay\|subtitles` | See [Output modes](#output-modes) above |
 | `--auto-sync`, `--base-clip` | Automatic sync, see above |
 
-Allowed fields: `time`, `depth`, `temp`, `pressure`, `hr`.
+Fields for `--fields`, in the order they should appear:
+
+| Field | Shows |
+| --- | --- |
+| `time`, `depth`, `temp`, `pressure`, `hr` | Dive time, depth, temperature, tank pressure and heart rate |
+| `maxdepth` | Deepest point so far |
+| `rate` | Ascent or descent rate, averaged over 20 seconds |
+| `deco` | No-stop time, or the next deco stop |
+| `gas` | Gas being breathed |
+
+Maximum depth and rate are worked out from the depth, so every log has them. Deco and gas need a log that contains them: Subsurface and UDDF files can, and a CSV may have a no-stop time column (`NDL`, or `ndl=...` in `--column-map`).
 
 ## Notes
 

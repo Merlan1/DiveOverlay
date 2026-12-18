@@ -67,6 +67,22 @@ impl UnitSystem {
         }
     }
 
+    /// How fast the diver goes up (positive) or down, with the direction in
+    /// words. Whole numbers: the depth readings behind it aren't any better.
+    pub fn rate(self, up_m_per_min: f64) -> String {
+        let (speed, unit) = match self {
+            UnitSystem::Metric => (up_m_per_min, "m/min"),
+            UnitSystem::Imperial => (up_m_per_min / METERS_PER_FOOT, "ft/min"),
+        };
+        let speed = speed.round();
+        let direction = match speed {
+            s if s > 0.0 => "Ascent",
+            s if s < 0.0 => "Descent",
+            _ => "Rate",
+        };
+        format!("{direction}: {:.0} {unit}", speed.abs())
+    }
+
     pub fn pressure(self, bar: f64) -> String {
         match self {
             UnitSystem::Metric => format!("{bar:.0} bar"),
@@ -91,7 +107,12 @@ mod tests {
         assert_eq!(imperial.depth(-0.05), ("0".to_string(), "ft"));
         assert_eq!(imperial.temperature(20.0), "68 F");
         assert_eq!(imperial.pressure(200.0), "2901 psi");
+        assert_eq!(imperial.rate(9.0), "Ascent: 30 ft/min");
         let metric = UnitSystem::Metric;
+        assert_eq!(
+            (metric.rate(-12.4), metric.rate(-0.4)),
+            ("Descent: 12 m/min".into(), "Rate: 0 m/min".into())
+        );
         assert_eq!(metric.depth(30.48), ("30.5".to_string(), "m"));
         assert_eq!(
             (metric.temperature(20.0), metric.pressure(200.0)),
