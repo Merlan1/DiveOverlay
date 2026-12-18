@@ -5,6 +5,7 @@ pub mod dives;
 pub mod error;
 pub mod ffprobe;
 pub mod import;
+pub mod layout;
 pub mod lookup;
 pub mod merge;
 pub mod model;

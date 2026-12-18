@@ -16,8 +16,10 @@ use dive_overlay_core::csv_data::{
 };
 use dive_overlay_core::dives::{place_clips, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::ensure_ffmpeg_available;
+use dive_overlay_core::layout::{Element, Layout, Position, POSITIONS};
 use dive_overlay_core::overlay::{GraphStyle, Look};
 use dive_overlay_core::pipeline::{Codec, Excerpt, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality};
+use dive_overlay_core::settings::percent_to_factor;
 use dive_overlay_core::sync::{compute_auto_sync, derive_output_path, parse_clip_spec, AutoSyncParams};
 use dive_overlay_core::units::UnitSystem;
 use dive_overlay_core::{ClipJob, CoreError};
@@ -108,6 +110,32 @@ struct Args {
     /// Shows a small depth profile (graph)
     #[arg(long)]
     show_graph: bool,
+
+    /// Where the info box goes: top-left, top, top-right, left, center, right,
+    /// bottom-left, bottom or bottom-right, optionally with the distances from
+    /// there in percent of the picture, such as top-right:2,5
+    #[arg(long, default_value = "top-left")]
+    info_position: String,
+
+    /// Size of the info box in percent, from 50 to 300
+    #[arg(long, default_value_t = 100.0)]
+    info_size: f64,
+
+    /// How solid the info box's background is, from 0 (none) to 100
+    #[arg(long, default_value_t = 45.0)]
+    info_opacity: f64,
+
+    /// Where the depth profile goes, like --info-position
+    #[arg(long, default_value = "bottom-left")]
+    graph_position: String,
+
+    /// Size of the depth profile in percent, from 50 to 300
+    #[arg(long, default_value_t = 100.0)]
+    graph_size: f64,
+
+    /// How solid the depth profile's background is, from 0 (none) to 100
+    #[arg(long, default_value_t = 35.0)]
+    graph_opacity: f64,
 
     /// What the depth profile shows: so-far (up to the current moment), dot
     /// or playhead (the whole dive, with a dot or a vertical line at the
@@ -370,6 +398,35 @@ fn print_line(line: &str) {
     }
 }
 
+fn parse_layout(args: &Args) -> Result<Layout> {
+    let element = |name: &str, position: &str, margin, size, opacity| {
+        Ok::<_, anyhow::Error>(Element {
+            position: Position::parse(position, margin).ok_or_else(|| {
+                let names: Vec<&str> = POSITIONS.iter().map(|(name, ..)| *name).collect();
+                anyhow!(
+                    "Invalid --{name}-position value: {position} (expected: {}, optionally with distances in percent, such as top-right:2,5)",
+                    names.join(", ")
+                )
+            })?,
+            scale: percent_to_factor(size, Element::SCALE)
+                .ok_or_else(|| anyhow!("Invalid --{name}-size value: {size} (expected: 50 to 300)"))?,
+            opacity: percent_to_factor(opacity, 0.0..=1.0)
+                .ok_or_else(|| anyhow!("Invalid --{name}-opacity value: {opacity} (expected: 0 to 100)"))?,
+        })
+    };
+    let (info, graph) = (Layout::INFO_MARGIN, Layout::GRAPH_MARGIN);
+    Ok(Layout {
+        info: element("info", &args.info_position, info, args.info_size, args.info_opacity)?,
+        graph: element(
+            "graph",
+            &args.graph_position,
+            graph,
+            args.graph_size,
+            args.graph_opacity,
+        )?,
+    })
+}
+
 /// Prints a run's progress, rewriting one terminal line for the counters.
 #[derive(Default)]
 struct ProgressPrinter {
@@ -523,7 +580,10 @@ fn main() -> Result<()> {
         graph,
         mode,
         interpolate: args.interpolate,
-        look: Look { units },
+        look: Look {
+            units,
+            layout: parse_layout(&args)?,
+        },
         resolution,
         excerpt: args.test.map(|duration_sec| Excerpt {
             start_sec: args.test_start,

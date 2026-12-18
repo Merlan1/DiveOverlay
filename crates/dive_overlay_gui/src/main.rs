@@ -15,8 +15,9 @@ use dive_overlay_core::csv_data::{
 use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::probe_video;
 use dive_overlay_core::import::LOG_EXTENSIONS;
+use dive_overlay_core::layout::{Element, Layout, Position, POSITIONS};
 use dive_overlay_core::model::FIELDS;
-use dive_overlay_core::overlay::{build_overlay_lines, draw_depth_graph, draw_overlay, OverlayCache, GRAPH_STYLES};
+use dive_overlay_core::overlay::{build_overlay_lines, draw, Graph, OverlayCache, GRAPH_STYLES};
 use dive_overlay_core::pipeline::{
     extract_frame_at, Excerpt, OutputMode, ProcessingOptions, CODECS, OUTPUT_RESOLUTIONS, PRESETS, QUALITIES,
 };
@@ -455,6 +456,16 @@ impl App {
             });
         });
         let subtitle_mode = options.mode == OutputMode::Subtitles;
+        let layout = &mut options.look.layout;
+        let shows_graph = options.graph.is_some();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!subtitle_mode, |ui| {
+                ui_element(ui, "Info box:", &mut layout.info, Layout::INFO_MARGIN);
+            });
+            ui.add_enabled_ui(!subtitle_mode && shows_graph, |ui| {
+                ui_element(ui, "Depth profile:", &mut layout.graph, Layout::GRAPH_MARGIN);
+            });
+        });
         ui.horizontal(|ui| {
             // Subtitle mode re-muxes losslessly, so there is nothing to
             // resize -- greyed out for the same reason as codec and preset.
@@ -1326,18 +1337,13 @@ impl App {
             options.interpolate,
             options.look.units,
         );
-        draw_overlay(&mut frame, &lines, &mut OverlayCache::new());
-        if let Some(style) = options.graph {
-            draw_depth_graph(
-                &mut frame,
-                samples,
-                times,
-                dive_sec,
-                style,
-                &options.look,
-                &mut OverlayCache::new(),
-            );
-        }
+        let graph = options.graph.map(|style| Graph {
+            samples,
+            times,
+            dive_sec,
+            style,
+        });
+        draw(&mut frame, &lines, graph, &options.look, &mut OverlayCache::new());
 
         let (w, h) = frame.dimensions();
         let color_image = egui::ColorImage::from_rgb([w as usize, h as usize], frame.as_raw());
@@ -1554,6 +1560,33 @@ impl App {
         let (dives, lines) = plan_runs(&self.logs, &clips, merge_output);
         self.log_lines.extend(lines);
         dives
+    }
+}
+
+/// Position, size and background of one part of the overlay.
+fn ui_element(ui: &mut egui::Ui, label: &str, element: &mut Element, margin: (f64, f64)) {
+    ui.label(label);
+    let at_usual_distance = |(_, _, horizontal, vertical)| Position::at(horizontal, vertical, margin);
+    let current = element.position.named();
+    let exact = element.position == at_usual_distance(current);
+    egui::ComboBox::from_id_salt((label, "position"))
+        .width(95.0)
+        .selected_text(if exact { current.1 } else { "Custom" })
+        .show_ui(ui, |ui| {
+            for position in POSITIONS {
+                ui.selectable_value(&mut element.position, at_usual_distance(position), position.1);
+            }
+        });
+    for (factor, allowed, hint) in [
+        (&mut element.scale, Element::SCALE, "Size"),
+        (&mut element.opacity, 0.0..=1.0, "How solid the background is"),
+    ] {
+        let mut percent = (*factor * 100.0).round();
+        let allowed = allowed.start() * 100.0..=allowed.end() * 100.0;
+        let drag = egui::DragValue::new(&mut percent).suffix("%").range(allowed);
+        if ui.add(drag).on_hover_text(hint).changed() {
+            *factor = percent / 100.0;
+        }
     }
 }
 

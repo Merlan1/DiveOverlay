@@ -11,7 +11,7 @@ use image::RgbImage;
 use crate::error::CoreError;
 use crate::ffprobe::{probe_video, ColorTags, VideoInfo};
 use crate::model::{ClipJob, DiveSample, Field, DEFAULT_FIELDS};
-use crate::overlay::{build_overlay_lines, draw_depth_graph_yuv, draw_overlay_yuv, GraphStyle, Look, OverlayCache};
+use crate::overlay::{build_overlay_lines, draw_yuv, Graph, GraphStyle, Look, OverlayCache};
 use crate::subtitle::build_srt;
 use crate::yuv::{ColorRange, Yuv420Frame};
 
@@ -1037,19 +1037,13 @@ pub fn process_clip(
             options.interpolate,
             options.look.units,
         );
-        draw_overlay_yuv(&mut img, &lines, &mut overlay_cache, range);
-        if let Some(style) = options.graph {
-            draw_depth_graph_yuv(
-                &mut img,
-                samples,
-                times,
-                dive_sec,
-                style,
-                &options.look,
-                range,
-                &mut overlay_cache,
-            );
-        }
+        let graph = options.graph.map(|style| Graph {
+            samples,
+            times,
+            dive_sec,
+            style,
+        });
+        draw_yuv(&mut img, &lines, graph, &options.look, range, &mut overlay_cache);
 
         if let Some(stdin) = encoder.stdin.as_mut() {
             if let Err(e) = write_frame(stdin, img.as_raw()) {

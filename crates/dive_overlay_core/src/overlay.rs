@@ -8,6 +8,7 @@ use imageproc::drawing::{
 use imageproc::rect::Rect;
 
 use crate::csv_data::format_duration;
+use crate::layout::{arrange, Area, Element, Layout};
 use crate::lookup::choose_sample_index;
 use crate::model::{field_raw_value, format_field_value, value_for_field, DiveSample, Field};
 use crate::units::UnitSystem;
@@ -194,12 +195,10 @@ pub struct OverlayCache {
 
 struct CachedTile {
     lines: Vec<String>,
-    x: i32,
-    y: i32,
-    /// Stands in for the whole `OverlayMetrics` in the cache key, since the
-    /// rest is derived from it: a tile rendered for one frame size must not
-    /// be reused at another.
-    line_height: i32,
+    /// Part of the key, as a tile rendered for one frame size must not be
+    /// reused at another. Where the tile goes isn't: moving it changes nothing
+    /// about the picture in it.
+    metrics: OverlayMetrics,
     image: RgbaImage,
     /// The same tile converted for planar 4:2:0 compositing, built on first
     /// use and kept for as long as `image` is. This is what makes the YUV
@@ -239,6 +238,10 @@ const MIN_LINE_HEIGHT: i32 = 24;
 /// the overlay's sizes were originally hand-tuned.
 const REFERENCE_LINE_HEIGHT: f32 = 48.0;
 
+fn background_alpha(element: &Element) -> u8 {
+    (element.opacity.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 /// Frame-relative sizing for the info box.
 ///
 /// The overlay's proportions were hand-tuned at roughly 1080p, but only the
@@ -249,32 +252,37 @@ const REFERENCE_LINE_HEIGHT: f32 = 48.0;
 /// every size from one factor keeps the overlay the same fraction of the
 /// picture at any resolution, and by construction leaves the 1080p rendering
 /// byte-identical to what it was.
+#[derive(Clone, Copy, PartialEq)]
 struct OverlayMetrics {
     line_height: i32,
     font: PxScale,
     padding: i32,
+    background_alpha: u8,
 }
 
 impl OverlayMetrics {
-    fn for_frame(height: u32) -> Self {
+    fn for_frame(height: u32, element: &Element) -> Self {
         let line_height = line_height_for(height);
         let scale = line_height as f32 / REFERENCE_LINE_HEIGHT;
+        // What the user asked for comes on top, so it may go below the floors.
+        let chosen = element.scale as f32;
         Self {
-            line_height,
+            line_height: (line_height as f32 * chosen).round() as i32,
             // Floored for the same reason as the line height: below roughly
             // 800px tall, strict proportionality would shrink the text past
             // readable, so legibility wins over exact scaling there.
-            font: PxScale::from((22.0 * scale).max(16.0)),
-            padding: (14.0 * scale).max(6.0).round() as i32,
+            font: PxScale::from((22.0 * scale).max(16.0) * chosen),
+            padding: ((14.0 * scale).max(6.0) * chosen).round() as i32,
+            background_alpha: background_alpha(element),
         }
     }
 }
 
 /// Renders `lines` into a standalone RGBA tile: a translucent background
-/// (alpha baked in at 0.45) with opaque text drawn on top. The tile carries its own
+/// (alpha baked in) with opaque text drawn on top. The tile carries its own
 /// alpha channel so it can be composited onto any frame later without
 /// redoing font/text work.
-fn render_tile(lines: &[String], x: i32, y: i32, metrics: &OverlayMetrics) -> CachedTile {
+fn render_tile(lines: &[String], metrics: &OverlayMetrics) -> CachedTile {
     let padding = metrics.padding;
     let scale = metrics.font;
     let font = font();
@@ -287,8 +295,8 @@ fn render_tile(lines: &[String], x: i32, y: i32, metrics: &OverlayMetrics) -> Ca
         + padding * 2;
     let box_h = metrics.line_height * lines.len() as i32 + padding;
 
-    let bg_alpha = (0.45_f32 * 255.0).round() as u8;
-    let mut tile = RgbaImage::from_pixel(box_w.max(1) as u32, box_h.max(1) as u32, Rgba([20, 20, 20, bg_alpha]));
+    let background = Rgba([20, 20, 20, metrics.background_alpha]);
+    let mut tile = RgbaImage::from_pixel(box_w.max(1) as u32, box_h.max(1) as u32, background);
 
     let mut text_y = padding / 2;
     for line in lines {
@@ -306,9 +314,7 @@ fn render_tile(lines: &[String], x: i32, y: i32, metrics: &OverlayMetrics) -> Ca
 
     CachedTile {
         lines: lines.to_vec(),
-        x,
-        y,
-        line_height: metrics.line_height,
+        metrics: *metrics,
         image: tile,
         yuv: None,
     }
@@ -349,70 +355,11 @@ fn composite_tile(img: &mut RgbImage, tile: &RgbaImage, x: i32, y: i32) {
     }
 }
 
-/// Position of the info box on a `w` x `h` frame, aligned so it can be
-/// composited into 4:2:0 chroma without straddling a block. The RGB and YUV
-/// paths share it so the GUI's preview lands on exactly the same pixels as
-/// the burned-in output.
-fn overlay_origin(w: u32, h: u32) -> (i32, i32) {
-    (
-        align_to_chroma_grid((w as f64 * 0.04) as i32),
-        align_to_chroma_grid((h as f64 * 0.06) as i32),
-    )
-}
-
-/// Renders the info box into `cache` if the cached tile is stale, and returns
-/// it. Shared by both composite paths so the caching rule lives in one place.
-fn cached_overlay_tile<'a>(
-    cache: &'a mut OverlayCache,
-    lines: &[String],
-    w: u32,
-    h: u32,
-) -> Option<&'a mut CachedTile> {
-    let (x, y) = overlay_origin(w, h);
-    let metrics = OverlayMetrics::for_frame(h);
-
-    let needs_render = match &cache.tile {
-        Some(cached) => {
-            cached.x != x
-                || cached.y != y
-                || cached.line_height != metrics.line_height
-                || cached.lines.as_slice() != lines
-        }
-        None => true,
-    };
-    if needs_render {
-        cache.tile = Some(render_tile(lines, x, y, &metrics));
-    }
-    cache.tile.as_mut()
-}
-
-/// Draws the info box onto a packed-RGB frame (the GUI's sync preview).
-pub fn draw_overlay(img: &mut RgbImage, lines: &[String], cache: &mut OverlayCache) {
-    let (w, h) = img.dimensions();
-    if let Some(cached) = cached_overlay_tile(cache, lines, w, h) {
-        composite_tile(img, &cached.image, cached.x, cached.y);
-    }
-}
-
-/// Draws the info box onto a planar YUV frame (the processing pipeline).
-pub fn draw_overlay_yuv(frame: &mut Yuv420Frame, lines: &[String], cache: &mut OverlayCache, range: ColorRange) {
-    let (w, h) = (frame.width(), frame.height());
-    let Some(cached) = cached_overlay_tile(cache, lines, w, h) else {
-        return;
-    };
-
-    let stale = !matches!(&cached.yuv, Some((cached_range, _)) if *cached_range == range);
-    if stale {
-        cached.yuv = Some((range, YuvTile::from_rgba(&cached.image, range)));
-    }
-    let (_, tile) = cached.yuv.as_ref().expect("just populated");
-    composite_tile_yuv(frame, tile, cached.x, cached.y);
-}
-
 /// How the overlay looks, whatever it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Look {
     pub units: UnitSystem,
+    pub layout: Layout,
 }
 
 /// How much of the dive the depth graph shows, and how it marks "now".
@@ -461,6 +408,7 @@ impl GraphStyle {
 /// a single pixel, which is invisible on a 5K frame.
 #[derive(PartialEq)]
 struct GraphMetrics {
+    background_alpha: u8,
     font: PxScale,
     inset: i32,
     stroke: i32,
@@ -468,13 +416,15 @@ struct GraphMetrics {
 }
 
 impl GraphMetrics {
-    fn for_frame(height: u32) -> Self {
+    fn for_frame(height: u32, element: &Element) -> Self {
         let scale = line_height_for(height) as f32 / REFERENCE_LINE_HEIGHT;
+        let chosen = element.scale as f32;
         Self {
-            font: PxScale::from((14.0 * scale).max(11.0)),
-            inset: (4.0 * scale).max(2.0).round() as i32,
-            stroke: (scale.round() as i32).max(1),
-            dot_radius: (5.0 * scale).max(3.0).round() as i32,
+            background_alpha: background_alpha(element),
+            font: PxScale::from((14.0 * scale).max(11.0) * chosen),
+            inset: ((4.0 * scale).max(2.0) * chosen).round() as i32,
+            stroke: ((scale * chosen).round() as i32).max(1),
+            dot_radius: ((5.0 * scale).max(3.0) * chosen).round().max(3.0) as i32,
         }
     }
 }
@@ -678,7 +628,7 @@ pub(crate) fn composite_tile_yuv(frame: &mut Yuv420Frame, tile: &YuvTile, x: i32
     }
 
     // --- chroma, at half resolution on both axes ---
-    // `x` and `y` are even (see `align_to_chroma_grid`), so the tile's own
+    // `x` and `y` are even (see `layout::align_to_chroma_grid`), so the tile's own
     // 2x2 blocks line up exactly with the frame's chroma grid and the mapping
     // is a plain halving of the offset.
     let cx_off = x / 2;
@@ -723,15 +673,6 @@ fn blend_u8(src: u8, dst: u8, alpha: u8) -> u8 {
 /// detecting the footage's colour matrix.
 const DEPTH_CURVE_GREY: u8 = 210;
 
-/// Rounds a tile's placement down to an even coordinate.
-///
-/// 4:2:0 stores one chroma sample per 2x2 luma block, so a tile starting on
-/// an odd row or column would straddle those blocks and its chroma would
-/// bleed a pixel outside its own edges. Costs at most one pixel of position.
-fn align_to_chroma_grid(value: i32) -> i32 {
-    value & !1
-}
-
 /// Everything the graph's drawing step reads: the tile is a pure function of
 /// this, which is what lets it double as the cache key. Unlike the info box --
 /// whose text changes about once a second and can be compared as strings --
@@ -741,8 +682,6 @@ fn align_to_chroma_grid(value: i32) -> i32 {
 struct GraphPlan {
     width: u32,
     height: u32,
-    x: i32,
-    y: i32,
     metrics: GraphMetrics,
     /// The polyline in tile-local pixels. Quantizing here rather than at draw
     /// time is what makes the key exact: two frames with the same plan
@@ -773,6 +712,12 @@ fn depth_on_curve(samples: &[DiveSample], times: &[f64], sec: f64) -> Option<f64
     Some(d0 + (d1 - d0) * (sec - t0) / (t1 - t0))
 }
 
+/// Unrounded: where the graph goes depends on it.
+fn graph_size(look: &Look, frame_w: u32, frame_h: u32) -> (f64, f64) {
+    let scale = look.layout.graph.scale;
+    (frame_w as f64 * 0.32 * scale, frame_h as f64 * 0.18 * scale)
+}
+
 /// Works out what the depth-profile graph should look like, or `None` when
 /// there is nothing to plot.
 ///
@@ -793,13 +738,11 @@ fn plan_graph(
         return None;
     }
 
-    let graph_w = (frame_w as f64 * 0.32) as u32;
-    let graph_h = (frame_h as f64 * 0.18) as u32;
+    let (graph_w, graph_h) = graph_size(look, frame_w, frame_h);
+    let (graph_w, graph_h) = (graph_w as u32, graph_h as u32);
     if graph_w == 0 || graph_h == 0 {
         return None;
     }
-    let x = align_to_chroma_grid((frame_w as f64 * 0.04) as i32);
-    let y = align_to_chroma_grid((frame_h as f64 * 0.72) as i32);
 
     // A plot of the dive so far starts at elapsed zero
     // and its right edge is "now". The box is a fixed fraction of the frame,
@@ -867,7 +810,7 @@ fn plan_graph(
         format!("{depth}{unit}")
     };
 
-    let metrics = GraphMetrics::for_frame(frame_h);
+    let metrics = GraphMetrics::for_frame(frame_h, &look.layout.graph);
     // Before and after the logged dive there is no position to show.
     let marker = match style {
         _ if !(0.0..=end_sec).contains(&now_sec) => None,
@@ -883,8 +826,6 @@ fn plan_graph(
     Some(GraphPlan {
         width: graph_w,
         height: graph_h,
-        x,
-        y,
         metrics,
         points,
         marker,
@@ -906,8 +847,8 @@ fn render_graph_tile(plan: &GraphPlan) -> RgbaImage {
     // The translucent background is baked into the tile's alpha channel
     // instead of being blended against the frame up front, so the frame is
     // read exactly once, during the composite.
-    let bg_alpha = (0.35_f32 * 255.0).round() as u8;
-    let mut tile = RgbaImage::from_pixel(plan.width, plan.height, Rgba([10, 10, 10, bg_alpha]));
+    let background = Rgba([10, 10, 10, plan.metrics.background_alpha]);
+    let mut tile = RgbaImage::from_pixel(plan.width, plan.height, background);
 
     draw_thick_hollow_rect(
         &mut tile,
@@ -966,78 +907,151 @@ fn render_graph_tile(plan: &GraphPlan) -> RgbaImage {
     tile
 }
 
-/// Returns the cached graph tile, re-rendering it only when the plan changed.
-///
-/// The plan only changes when the plot reaches a new whole second, so at
-/// 30 fps 29 frames out of 30 pay a plan comparison and a blend instead of a
-/// re-render and a YUV conversion -- the same bargain `cached_overlay_tile`
-/// makes for the info box, whose text turns over on the same cadence.
-#[allow(clippy::too_many_arguments)]
-fn cached_graph_tile<'a>(
-    cache: &'a mut OverlayCache,
-    samples: &[DiveSample],
-    times: &[f64],
-    dive_sec: f64,
-    style: GraphStyle,
-    look: &Look,
-    w: u32,
-    h: u32,
-) -> Option<&'a mut CachedGraph> {
-    let plan = plan_graph(samples, times, dive_sec, style, look, w, h)?;
-
-    let needs_render = !matches!(&cache.graph, Some(cached) if cached.plan == plan);
-    if needs_render {
-        let image = render_graph_tile(&plan);
-        cache.graph = Some(CachedGraph { plan, image, yuv: None });
-    }
-    cache.graph.as_mut()
+/// What the depth graph is drawn from.
+#[derive(Clone, Copy)]
+pub struct Graph<'a> {
+    pub samples: &'a [DiveSample],
+    pub times: &'a [f64],
+    pub dive_sec: f64,
+    pub style: GraphStyle,
 }
 
-/// Draws the depth profile onto a packed-RGB frame (the GUI's sync preview).
-pub fn draw_depth_graph(
+/// Where the parts of the overlay ended up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Drawn {
+    pub info: Option<Area>,
+    pub graph: Option<Area>,
+}
+
+impl OverlayCache {
+    /// Brings both tiles up to date and places them. A tile is only rendered
+    /// again if its content changed: the text and the graph turn over about
+    /// once a second, so 29 frames out of 30 pay a comparison and a blend
+    /// instead of a rendering and a YUV conversion.
+    fn prepare(&mut self, lines: &[String], graph: Option<Graph>, look: &Look, w: u32, h: u32) -> Drawn {
+        if lines.is_empty() {
+            self.tile = None;
+        } else {
+            let metrics = OverlayMetrics::for_frame(h, &look.layout.info);
+            let current = matches!(&self.tile, Some(tile) if tile.metrics == metrics && tile.lines == lines);
+            if !current {
+                self.tile = Some(render_tile(lines, &metrics));
+            }
+        }
+
+        match graph.and_then(|g| plan_graph(g.samples, g.times, g.dive_sec, g.style, look, w, h)) {
+            None => self.graph = None,
+            Some(plan) if matches!(&self.graph, Some(cached) if cached.plan == plan) => {}
+            Some(plan) => {
+                let image = render_graph_tile(&plan);
+                self.graph = Some(CachedGraph { plan, image, yuv: None });
+            }
+        }
+
+        let info = self.tile.as_ref().map(|tile| tile.image.dimensions());
+        let graph = self.graph.as_ref().map(|_| graph_size(look, w, h));
+        let (info, graph) = arrange(&look.layout, info, graph, (w, h));
+        Drawn { info, graph }
+    }
+}
+
+/// Draws the overlay onto a packed-RGB frame (the GUI's preview).
+pub fn draw(
     img: &mut RgbImage,
-    samples: &[DiveSample],
-    times: &[f64],
-    dive_sec: f64,
-    style: GraphStyle,
+    lines: &[String],
+    graph: Option<Graph>,
     look: &Look,
     cache: &mut OverlayCache,
-) {
+) -> Drawn {
     let (w, h) = img.dimensions();
-    if let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, style, look, w, h) {
-        let (x, y) = (cached.plan.x, cached.plan.y);
-        composite_tile(img, &cached.image, x, y);
+    let drawn = cache.prepare(lines, graph, look, w, h);
+    if let (Some(tile), Some(area)) = (&cache.tile, drawn.info) {
+        composite_tile(img, &tile.image, area.x, area.y);
     }
+    if let (Some(graph), Some(area)) = (&cache.graph, drawn.graph) {
+        composite_tile(img, &graph.image, area.x, area.y);
+    }
+    drawn
 }
 
-/// Draws the depth profile onto a planar YUV frame (the processing pipeline).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_depth_graph_yuv(
+/// Draws the overlay onto a planar YUV frame (the processing pipeline).
+pub fn draw_yuv(
     frame: &mut Yuv420Frame,
-    samples: &[DiveSample],
-    times: &[f64],
-    dive_sec: f64,
-    style: GraphStyle,
+    lines: &[String],
+    graph: Option<Graph>,
     look: &Look,
     range: ColorRange,
     cache: &mut OverlayCache,
-) {
-    let (w, h) = (frame.width(), frame.height());
-    let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, style, look, w, h) else {
-        return;
-    };
-
-    let stale = !matches!(&cached.yuv, Some((cached_range, _)) if *cached_range == range);
-    if stale {
-        cached.yuv = Some((range, YuvTile::from_rgba(&cached.image, range)));
+) -> Drawn {
+    let drawn = cache.prepare(lines, graph, look, frame.width(), frame.height());
+    if let (Some(tile), Some(area)) = (&mut cache.tile, drawn.info) {
+        let yuv = converted(&mut tile.yuv, &tile.image, range);
+        composite_tile_yuv(frame, yuv, area.x, area.y);
     }
-    let (_, tile) = cached.yuv.as_ref().expect("just populated");
-    composite_tile_yuv(frame, tile, cached.plan.x, cached.plan.y);
+    if let (Some(graph), Some(area)) = (&mut cache.graph, drawn.graph) {
+        let yuv = converted(&mut graph.yuv, &graph.image, range);
+        composite_tile_yuv(frame, yuv, area.x, area.y);
+    }
+    drawn
+}
+
+/// A tile's conversion for this color range, made if there isn't one yet.
+fn converted<'a>(cached: &'a mut Option<(ColorRange, YuvTile)>, image: &RgbaImage, range: ColorRange) -> &'a YuvTile {
+    if matches!(cached, Some((cached_range, _)) if *cached_range != range) {
+        *cached = None;
+    }
+    let (_, tile) = cached.get_or_insert_with(|| (range, YuvTile::from_rgba(image, range)));
+    tile
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw_overlay(img: &mut RgbImage, lines: &[String], cache: &mut OverlayCache) {
+        draw(img, lines, None, &Look::default(), cache);
+    }
+
+    fn draw_overlay_yuv(frame: &mut Yuv420Frame, lines: &[String], cache: &mut OverlayCache, range: ColorRange) {
+        draw_yuv(frame, lines, None, &Look::default(), range, cache);
+    }
+
+    fn graph_so_far<'a>(samples: &'a [DiveSample], times: &'a [f64], dive_sec: f64) -> Option<Graph<'a>> {
+        Some(Graph {
+            samples,
+            times,
+            dive_sec,
+            style: GraphStyle::SoFar,
+        })
+    }
+
+    fn draw_depth_graph(
+        img: &mut RgbImage,
+        samples: &[DiveSample],
+        times: &[f64],
+        dive_sec: f64,
+        cache: &mut OverlayCache,
+    ) {
+        draw(
+            img,
+            &[],
+            graph_so_far(samples, times, dive_sec),
+            &Look::default(),
+            cache,
+        );
+    }
+
+    fn draw_depth_graph_yuv(
+        frame: &mut Yuv420Frame,
+        samples: &[DiveSample],
+        times: &[f64],
+        dive_sec: f64,
+        range: ColorRange,
+        cache: &mut OverlayCache,
+    ) {
+        let graph = graph_so_far(samples, times, dive_sec);
+        draw_yuv(frame, &[], graph, &Look::default(), range, cache);
+    }
 
     /// Builds a flat-grey YUV frame and the equivalent RGB frame, so the two
     /// composite paths start from identical pictures.
@@ -1161,16 +1175,7 @@ mod tests {
         let samples = vec![sample(0.0, 1.0), sample(10.0, 5.0), sample(20.0, 3.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
 
-        draw_depth_graph_yuv(
-            &mut yuv,
-            &samples,
-            &times,
-            15.0,
-            GraphStyle::SoFar,
-            &Look::default(),
-            range,
-            &mut OverlayCache::new(),
-        );
+        draw_depth_graph_yuv(&mut yuv, &samples, &times, 15.0, range, &mut OverlayCache::new());
 
         let (cw, ch) = yuv.chroma_dimensions();
         let raw = yuv.as_raw();
@@ -1202,17 +1207,6 @@ mod tests {
             full > limited,
             "full-range text should be brighter: {full} vs {limited}"
         );
-    }
-
-    /// The tile must start on an even row and column, or its chroma straddles
-    /// the frame's 2x2 blocks and bleeds a pixel outside its own edges.
-    #[test]
-    fn overlay_origin_lands_on_the_chroma_grid() {
-        for (w, h) in [(1920, 1080), (5312, 2988), (3840, 2160), (641, 481), (320, 240)] {
-            let (x, y) = overlay_origin(w, h);
-            assert_eq!(x % 2, 0, "odd x for {w}x{h}");
-            assert_eq!(y % 2, 0, "odd y for {w}x{h}");
-        }
     }
 
     fn sample(elapsed_sec: f64, depth_m: f64) -> DiveSample {
@@ -1363,15 +1357,7 @@ mod tests {
         let mut img = RgbImage::new(320, 240);
         let samples = vec![sample(0.0, 1.0), sample(5.0, 3.0), sample(10.0, 2.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
-        draw_depth_graph(
-            &mut img,
-            &samples,
-            &times,
-            10.0,
-            GraphStyle::SoFar,
-            &Look::default(),
-            &mut OverlayCache::new(),
-        );
+        draw_depth_graph(&mut img, &samples, &times, 10.0, &mut OverlayCache::new());
     }
 
     /// The plot spans the whole dive so far, so a sample from the first
@@ -1414,41 +1400,17 @@ mod tests {
         let mut img = RgbImage::new(1920, 1080);
         let mut cache = OverlayCache::new();
 
-        draw_depth_graph(
-            &mut img,
-            &samples,
-            &times,
-            2000.0,
-            GraphStyle::SoFar,
-            &Look::default(),
-            &mut cache,
-        );
+        draw_depth_graph(&mut img, &samples, &times, 2000.0, &mut cache);
         let first = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
 
         // One frame later at 30 fps: still the same whole second, so the plan
         // is identical and nothing may be re-rendered.
-        draw_depth_graph(
-            &mut img,
-            &samples,
-            &times,
-            2000.0 + 1.0 / 30.0,
-            GraphStyle::SoFar,
-            &Look::default(),
-            &mut cache,
-        );
+        draw_depth_graph(&mut img, &samples, &times, 2000.0 + 1.0 / 30.0, &mut cache);
         let next_frame = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
         assert_eq!(first, next_frame, "an unchanged plot must reuse the cached tile");
 
         // Far enough along that new samples have entered the plot.
-        draw_depth_graph(
-            &mut img,
-            &samples,
-            &times,
-            2300.0,
-            GraphStyle::SoFar,
-            &Look::default(),
-            &mut cache,
-        );
+        draw_depth_graph(&mut img, &samples, &times, 2300.0, &mut cache);
         let later = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
         assert_ne!(first, later, "a changed plot must re-render");
     }
@@ -1463,42 +1425,15 @@ mod tests {
         let (_, mut yuv) = matching_frames(320, 240, 128, range);
         let mut cache = OverlayCache::new();
 
-        draw_depth_graph_yuv(
-            &mut yuv,
-            &samples,
-            &times,
-            2000.0,
-            GraphStyle::SoFar,
-            &Look::default(),
-            range,
-            &mut cache,
-        );
+        draw_depth_graph_yuv(&mut yuv, &samples, &times, 2000.0, range, &mut cache);
         let first = cache.graph.as_ref().unwrap().yuv.as_ref().unwrap().1.luma.as_ptr();
 
-        draw_depth_graph_yuv(
-            &mut yuv,
-            &samples,
-            &times,
-            2000.0 + 1.0 / 30.0,
-            GraphStyle::SoFar,
-            &Look::default(),
-            range,
-            &mut cache,
-        );
+        draw_depth_graph_yuv(&mut yuv, &samples, &times, 2000.0 + 1.0 / 30.0, range, &mut cache);
         let again = cache.graph.as_ref().unwrap().yuv.as_ref().unwrap().1.luma.as_ptr();
         assert_eq!(first, again, "an unchanged tile must not be reconverted");
 
         // A different colour range must not reuse the old conversion.
-        draw_depth_graph_yuv(
-            &mut yuv,
-            &samples,
-            &times,
-            2000.0,
-            GraphStyle::SoFar,
-            &Look::default(),
-            ColorRange::Limited,
-            &mut cache,
-        );
+        draw_depth_graph_yuv(&mut yuv, &samples, &times, 2000.0, ColorRange::Limited, &mut cache);
         let converted = cache.graph.as_ref().unwrap().yuv.as_ref().unwrap();
         assert_eq!(converted.0, ColorRange::Limited);
     }
@@ -1507,12 +1442,12 @@ mod tests {
     /// making them frame-relative must leave it exactly as it was.
     #[test]
     fn metrics_at_1080p_match_the_hand_tuned_originals() {
-        let metrics = OverlayMetrics::for_frame(1080);
+        let metrics = OverlayMetrics::for_frame(1080, &Layout::default().info);
         assert_eq!(metrics.line_height, 48);
         assert_eq!(metrics.font.x, 22.0);
         assert_eq!(metrics.padding, 14);
 
-        let graph = GraphMetrics::for_frame(1080);
+        let graph = GraphMetrics::for_frame(1080, &Layout::default().graph);
         assert_eq!(graph.font.x, 14.0);
         assert_eq!(graph.inset, 4);
         assert_eq!(graph.stroke, 1);
@@ -1523,8 +1458,8 @@ mod tests {
     /// it. Text must grow with the box, keeping the ratio it has at 1080p.
     #[test]
     fn text_scales_with_the_frame_instead_of_staying_22px() {
-        let reference = OverlayMetrics::for_frame(1080);
-        let gopro_5k = OverlayMetrics::for_frame(2988);
+        let reference = OverlayMetrics::for_frame(1080, &Layout::default().info);
+        let gopro_5k = OverlayMetrics::for_frame(2988, &Layout::default().info);
 
         let box_growth = gopro_5k.line_height as f32 / reference.line_height as f32;
         let font_growth = gopro_5k.font.x / reference.font.x;
@@ -1536,8 +1471,10 @@ mod tests {
         assert!(gopro_5k.padding > reference.padding);
 
         // The graph's labels and strokes ride the same factor.
-        let graph = GraphMetrics::for_frame(2988);
-        assert!((graph.font.x / GraphMetrics::for_frame(1080).font.x - box_growth).abs() < 0.01);
+        let graph = GraphMetrics::for_frame(2988, &Layout::default().graph);
+        assert!(
+            (graph.font.x / GraphMetrics::for_frame(1080, &Layout::default().graph).font.x - box_growth).abs() < 0.01
+        );
         assert!(graph.stroke >= 3, "a 1px stroke is invisible at 5K: {}", graph.stroke);
     }
 
@@ -1546,11 +1483,11 @@ mod tests {
     /// line height already made with `MIN_LINE_HEIGHT`.
     #[test]
     fn text_stops_shrinking_on_very_small_frames() {
-        let tiny = OverlayMetrics::for_frame(120);
+        let tiny = OverlayMetrics::for_frame(120, &Layout::default().info);
         assert_eq!(tiny.line_height, MIN_LINE_HEIGHT);
         assert_eq!(tiny.font.x, 16.0);
         assert!(tiny.padding >= 6);
-        assert!(GraphMetrics::for_frame(120).font.x >= 11.0);
+        assert!(GraphMetrics::for_frame(120, &Layout::default().graph).font.x >= 11.0);
     }
 
     /// The cached tile is keyed on the frame's line height too: a tile
@@ -1636,6 +1573,7 @@ mod tests {
         let (samples, times) = v_shaped_dive();
         let look = Look {
             units: UnitSystem::Imperial,
+            ..Look::default()
         };
         let plan = plan_graph(&samples, &times, 0.0, GraphStyle::Dot, &look, 1000, 1000).unwrap();
         assert_eq!((plan.min_label.as_str(), plan.max_label.as_str()), ("0ft", "66ft"));
@@ -1658,6 +1596,50 @@ mod tests {
         // At the very edges it averages over what there is.
         assert_eq!(lines(2000.0, false), ["Max: 20.0 m", "Ascent: 1 m/min"]);
         assert_eq!(lines(2010.0, false), ["Max: 20.0 m"]);
+    }
+
+    /// Both ways of drawing have to agree, and the text and the curve stay
+    /// solid however see-through the background is.
+    #[test]
+    fn size_and_opacity_apply_to_the_preview_and_the_video() {
+        let (samples, times) = v_shaped_dive();
+        let graph = graph_so_far(&samples, &times, 900.0);
+        let lines = ["Depth: 18.0 m".to_string()];
+        let range = ColorRange::Full;
+        let mut look = Look::default();
+        let mut drawn = Vec::new();
+        for (scale, opacity) in [(1.0, 1.0), (2.0, 0.0)] {
+            for element in [&mut look.layout.info, &mut look.layout.graph] {
+                (element.scale, element.opacity) = (scale, opacity);
+            }
+            let (mut rgb, mut yuv) = matching_frames(1280, 720, 100, range);
+            let mut cache = OverlayCache::new();
+            let areas = draw(&mut rgb, &lines, graph, &look, &mut cache);
+            assert_eq!(draw_yuv(&mut yuv, &lines, graph, &look, range, &mut cache), areas);
+
+            for area in [areas.info.unwrap(), areas.graph.unwrap()] {
+                // Without the graph's border.
+                let inside = rgb.enumerate_pixels().filter(|(x, y, _)| {
+                    let (x, y) = (*x as i32 - area.x, *y as i32 - area.y);
+                    (4..area.width - 4).contains(&x) && (4..area.height - 4).contains(&y)
+                });
+                let greys: Vec<u8> = inside.map(|(_, _, pixel)| pixel.0[1]).collect();
+                assert!(greys.iter().any(|grey| *grey > 180), "the content is solid");
+                let untouched = greys.iter().filter(|grey| **grey == 100).count() as f64 / greys.len() as f64;
+                assert!(
+                    if opacity == 0.0 {
+                        untouched > 0.5
+                    } else {
+                        untouched < 0.01
+                    },
+                    "{untouched}"
+                );
+            }
+            drawn.push(areas);
+        }
+        let (one, two) = (drawn[0].graph.unwrap(), drawn[1].graph.unwrap());
+        assert!((two.width - one.width * 2).abs() <= 1 && (two.height - one.height * 2).abs() <= 1);
+        assert!(drawn[1].info.unwrap().width > drawn[0].info.unwrap().width * 19 / 10);
     }
 
     #[test]

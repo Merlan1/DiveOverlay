@@ -190,6 +190,9 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--hw-accel` | Hardware encoding (Intel Quick Sync, NVIDIA NVENC, or AMD AMF) for H264/H265, falling back to software automatically; the actual encoder used is printed/shown |
 | `--show-graph` | Small depth-profile graph (overlay mode only) |
 | `--graph-style so-far\|dot\|playhead` | `so-far` (default) draws the profile up to the current moment; `dot` and `playhead` show the whole dive from the start and mark the current position with a dot or a vertical line. Implies `--show-graph` |
+| `--info-position`, `--graph-position` | Where the info box and the depth profile go: `top-left`, `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom` or `bottom-right`. Append distances in percent of the picture to fine-tune, such as `top-right:2,5`. If both want the same place, the info box moves next to the profile |
+| `--info-size`, `--graph-size` | Size in percent, from 50 to 300 |
+| `--info-opacity`, `--graph-opacity` | How solid the background is, from 0 to 100 percent |
 | `--interpolate` | Smoothly interpolates field values between samples (cubic spline) instead of carrying the last known reading forward |
 | `--test [SECONDS]`, `--test-start SECONDS` | Only render part of the first clip to check the settings, 10 seconds unless you say otherwise. Written as `<output>_test.mp4`, so the real output is never touched |
 | `--mode overlay\|subtitles` | See [Output modes](#output-modes) above |

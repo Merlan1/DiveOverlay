@@ -5,8 +5,11 @@
 //! this version doesn't know costs that value, not the whole file. The values
 //! have the same names as on the command line.
 
+use std::ops::RangeInclusive;
+
 use serde_json::{json, Map, Value};
 
+use crate::layout::{Element, Layout, Position};
 use crate::model::Field;
 use crate::overlay::GraphStyle;
 use crate::pipeline::{Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality};
@@ -51,6 +54,7 @@ impl Settings {
             "mode": options.mode.as_str(),
             "interpolate": options.interpolate,
             "units": options.look.units.as_str(),
+            "layout": layout_to_json(&options.look.layout),
             "show_graph": options.graph.is_some(),
             "graph_style": self.graph_style.as_str(),
             "column_map": self.column_map,
@@ -83,6 +87,9 @@ impl Settings {
         reader.read("interpolate", &mut options.interpolate, Value::as_bool);
         reader.read_name("units", &mut options.look.units, UnitSystem::parse);
         reader.read_name("graph_style", &mut settings.graph_style, GraphStyle::parse);
+        let layout = &mut options.look.layout;
+        reader.read_element("info", &mut layout.info, Layout::INFO_MARGIN);
+        reader.read_element("graph", &mut layout.graph, Layout::GRAPH_MARGIN);
         let mut show_graph = false;
         reader.read("show_graph", &mut show_graph, Value::as_bool);
         options.graph = show_graph.then_some(settings.graph_style);
@@ -91,6 +98,23 @@ impl Settings {
         reader.read("merge", &mut settings.merge, Value::as_bool);
         (settings, reader.unusable)
     }
+}
+
+/// Size and opacity are percentages, as everywhere the user sees them.
+fn layout_to_json(layout: &Layout) -> Value {
+    let element = |element: &Element| {
+        json!({
+            "position": element.position.name(),
+            "size": (element.scale * 100.0).round(),
+            "opacity": (element.opacity * 100.0).round(),
+        })
+    };
+    json!({ "info": element(&layout.info), "graph": element(&layout.graph) })
+}
+
+/// A percentage within what's allowed, as a factor.
+pub fn percent_to_factor(percent: f64, allowed: RangeInclusive<f64>) -> Option<f64> {
+    Some(percent / 100.0).filter(|factor| allowed.contains(factor))
 }
 
 struct Reader<'a> {
@@ -104,6 +128,30 @@ impl Reader<'_> {
         match parse(value) {
             Some(parsed) => *target = parsed,
             None => self.unusable.push(format!("{key}: {value}")),
+        }
+    }
+
+    /// Reads one part of the `layout` object.
+    fn read_element(&mut self, part: &str, element: &mut Element, margin: (f64, f64)) {
+        let Some(json) = self.values.get("layout").and_then(|layout| layout.get(part)) else {
+            return;
+        };
+        let mut unusable = |key: &str, value: &Value| self.unusable.push(format!("layout {part} {key}: {value}"));
+        if let Some(value) = json.get("position") {
+            match value.as_str().and_then(|text| Position::parse(text, margin)) {
+                Some(position) => element.position = position,
+                None => unusable("position", value),
+            }
+        }
+        for (key, target, allowed) in [
+            ("size", &mut element.scale, Element::SCALE),
+            ("opacity", &mut element.opacity, 0.0..=1.0),
+        ] {
+            let Some(value) = json.get(key) else { continue };
+            match value.as_f64().and_then(|percent| percent_to_factor(percent, allowed)) {
+                Some(factor) => *target = factor,
+                None => unusable(key, value),
+            }
         }
     }
 
@@ -130,6 +178,14 @@ mod tests {
                 interpolate: true,
                 look: Look {
                     units: UnitSystem::Imperial,
+                    layout: Layout {
+                        info: Element {
+                            position: Position::parse("right:3.5,-10", (0.0, 0.0)).unwrap(),
+                            scale: 1.35,
+                            opacity: 0.0,
+                        },
+                        ..Layout::default()
+                    },
                 },
                 resolution: OutputResolution::Uhd4k,
                 excerpt: None,
@@ -157,6 +213,7 @@ mod tests {
         json["merge"] = json!("maybe");
         json["fields"] = json!(["depth", "mood"]);
         json["from_the_future"] = json!(1);
+        json["layout"]["graph"]["size"] = json!(9000);
         let (settings, unusable) = Settings::from_json(&json);
         let expected = Settings {
             merge: false,
@@ -170,7 +227,12 @@ mod tests {
         assert_eq!(settings, expected);
         assert_eq!(
             unusable,
-            ["fields: [\"depth\",\"mood\"]", "codec: \"av2\"", "merge: \"maybe\""]
+            [
+                "fields: [\"depth\",\"mood\"]",
+                "codec: \"av2\"",
+                "layout graph size: 9000",
+                "merge: \"maybe\""
+            ]
         );
         assert_eq!(Settings::from_json(&json!("nonsense")).0, Settings::default());
     }
