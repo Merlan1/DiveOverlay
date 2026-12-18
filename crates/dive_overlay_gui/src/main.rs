@@ -40,6 +40,8 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             let mut app = App::default();
             app.restore_settings(cc.storage.and_then(|storage| storage.get_string(SETTINGS_KEY)));
+            // Files opened with the program or dropped onto its icon.
+            app.add_dropped(std::env::args_os().skip(1).map(PathBuf::from).collect());
             let (tx, rx) = std::sync::mpsc::channel();
             app.update_rx = Some(rx);
             update_check::spawn_check(tx, cc.egui_ctx.clone());
