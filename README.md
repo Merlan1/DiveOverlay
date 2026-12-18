@@ -9,9 +9,13 @@ Overlays dive-computer telemetry (depth, temperature, pressure, heart rate, dive
 - **Overlay** (default): values burned directly into the video pixels.
 - **Subtitles**: values written as a soft subtitle track (SRT/`mov_text`), toggleable on/off in the player. Video/audio are copied losslessly (no re-encode); an `.srt` sidecar is also written.
 
+## Download
+
+Windows programs are on the [releases page](https://github.com/Merlan1/DiveOverlay/releases). To try what's coming next, get the **beta**, which is rebuilt with every change and may have bugs: [GUI](https://github.com/Merlan1/DiveOverlay/releases/download/beta/dive_overlay_gui.exe), [CLI](https://github.com/Merlan1/DiveOverlay/releases/download/beta/dive_overlay_cli.exe).
+
 ## Requirements
 
-- Rust (stable, 2021 edition) via [rustup](https://rustup.rs/)
+- Rust (stable, 2021 edition) via [rustup](https://rustup.rs/), only to build it yourself
 - `ffmpeg` and `ffprobe` on PATH (e.g. `winget install Gyan.FFmpeg` on Windows)
 
 ## Building & testing

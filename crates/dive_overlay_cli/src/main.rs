@@ -22,7 +22,7 @@ use dive_overlay_core::{ClipJob, CoreError};
 
 /// Overlays dive telemetry from a CSV onto a video.
 #[derive(Parser, Debug)]
-#[command(about = "Overlays dive telemetry from a dive log onto a video")]
+#[command(about = "Overlays dive telemetry from a dive log onto a video", version = dive_overlay_core::version())]
 struct Args {
     /// Path to the dive log: CSV, UDDF or Subsurface (.ssrf/.xml). Can be
     /// used multiple times, and a file may hold several dives; each clip is

@@ -1,0 +1,58 @@
+# Builds every push to main for Windows and offers it as the pre-release
+# "beta", always under the same links. Tests run on Forgejo, see
+# .forgejo/workflows/ci.yml.
+#
+# As a pre-release it's never GitHub's "latest" release, which is what the
+# GUI's update check asks for, so nobody on a stable version is told about it.
+
+name: Beta
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "screenshots/**", ".forgejo/**"]
+  workflow_dispatch:
+
+# Only the newest commit is worth publishing.
+concurrency:
+  group: beta
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        env:
+          # Without the C runtime built in, the programs would need the
+          # Visual C++ Redistributable.
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          export DIVE_OVERLAY_BUILD="beta (${GITHUB_SHA::7})"
+          cargo build --release --workspace --locked
+          target/release/dive_overlay_cli.exe --version
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<NOTES
+          The current state of \`main\`, built from $GITHUB_SHA on $(date -u +%Y-%m-%d). It's replaced with every change and may have bugs.
+
+          Needs \`ffmpeg\` and \`ffprobe\` on the PATH, see the [README](https://github.com/$GITHUB_REPOSITORY#readme). When reporting a problem, please include the version from the window title or \`--version\`.
+          NOTES
+          if gh release view beta > /dev/null 2>&1; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" -f sha="$GITHUB_SHA" -F force=true
+            gh release edit beta --prerelease --notes-file notes.md
+          else
+            gh release create beta --prerelease --target "$GITHUB_SHA" --title "Beta" --notes-file notes.md
+          fi
+          gh release upload beta --clobber target/release/dive_overlay_gui.exe target/release/dive_overlay_cli.exe
