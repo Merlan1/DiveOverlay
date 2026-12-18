@@ -5,19 +5,20 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use dive_overlay_core::batch::{
+    file_label, plan_runs, probe_clips, process_runs, scan_folder, BatchClip, BatchEvent, DiveRun, FolderContents,
+    LogEntry,
+};
 use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds, parse_fields,
 };
 use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::probe_video;
-use dive_overlay_core::merge::{finish_merge, plan_merge, MergePlan};
 use dive_overlay_core::overlay::{build_overlay_lines, draw_depth_graph, draw_overlay, OverlayCache};
 use dive_overlay_core::pipeline::{
-    extract_frame_at, process_clip, Codec, EncoderInfo, OutputMode, OutputResolution, Preset, ProcessingOptions,
-    OUTPUT_RESOLUTIONS,
+    extract_frame_at, Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, OUTPUT_RESOLUTIONS,
 };
-use dive_overlay_core::sync::derive_output_path;
-use dive_overlay_core::{ClipJob, RgbImage};
+use dive_overlay_core::RgbImage;
 
 mod update_check;
 use update_check::UpdateStatus;
@@ -61,87 +62,6 @@ impl ClipEntry {
     fn preview_dive_sec(&self) -> f64 {
         self.placement.sync.map_or(0.0, |sync| sync.dive_start_sec) + self.video_sync_sec
     }
-}
-
-/// One dive of a log file the user added. A log that can't be read stays in
-/// the list with the reason, rather than disappearing.
-struct LogEntry {
-    path: PathBuf,
-    /// Which of the file's dives this is, if it has several.
-    label: Option<String>,
-    log: Result<Arc<DiveLog>, String>,
-}
-
-impl LogEntry {
-    /// One entry per dive in the file, or a single one with the error.
-    fn load(path: &Path, column_map: &str) -> Vec<Self> {
-        let logs = parse_column_map(column_map).and_then(|map| DiveLog::load_all(&std::fs::read(path)?, &map));
-        let entry = |label, log| Self {
-            path: path.to_path_buf(),
-            label,
-            log,
-        };
-        match logs {
-            Ok(logs) => logs
-                .into_iter()
-                .map(|log| entry(log.label.clone(), Ok(Arc::new(log))))
-                .collect(),
-            Err(e) => vec![entry(None, Err(e.to_string()))],
-        }
-    }
-
-    fn name(&self) -> String {
-        match &self.label {
-            Some(label) => format!("{}, dive {label}", file_label(&self.path)),
-            None => file_label(&self.path),
-        }
-    }
-
-    /// What to append to file names made from this dive.
-    fn file_suffix(&self) -> String {
-        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
-        match &self.label {
-            Some(label) => format!("{stem}_{label}"),
-            None => stem.to_string(),
-        }
-    }
-
-    fn span(&self) -> Option<DiveSpan> {
-        self.log.as_ref().ok().map(|log| log.span())
-    }
-}
-
-fn file_label(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default()
-}
-
-/// Where one dive's combined video goes. With several dives the one path the
-/// user picked gets each dive's name appended, numbered if two share it.
-fn merge_output_for(chosen: &Path, suffix: &str, taken: &[PathBuf], several: bool) -> PathBuf {
-    if !several {
-        return chosen.to_path_buf();
-    }
-    let stem = chosen.file_stem().unwrap_or_default().to_string_lossy();
-    let base = format!("{stem}_{suffix}");
-    let mut candidate = chosen.with_file_name(format!("{base}.mp4"));
-    let mut number = 2;
-    while taken.contains(&candidate) {
-        candidate = chosen.with_file_name(format!("{base}_{number}.mp4"));
-        number += 1;
-    }
-    candidate
-}
-
-/// One dive's share of a run.
-struct DiveRun {
-    name: String,
-    log: Arc<DiveLog>,
-    jobs: Vec<ClipJob>,
-    /// When set, the clips are joined into this one file and their
-    /// individual outputs are demoted to scratch parts.
-    merge_output: Option<PathBuf>,
 }
 
 /// Everything the background worker needs for one run, bundled up so a new
@@ -577,39 +497,26 @@ impl App {
     /// Adds every video and CSV in a folder, leaving out subfolders and the
     /// videos an earlier run put there.
     fn add_folder(&mut self, folder: &Path) {
-        let files = match std::fs::read_dir(folder) {
-            Ok(entries) => entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file()),
+        let FolderContents {
+            logs,
+            videos,
+            earlier_results,
+        } = match scan_folder(folder) {
+            Ok(contents) => contents,
             Err(e) => {
                 self.log_lines
                     .push(format!("Error: couldn't read {}: {e}", folder.display()));
                 return;
             }
         };
-        let mut paths: Vec<PathBuf> = files.collect();
-        paths.sort();
-        let with_extension = |wanted: &[&str]| -> Vec<PathBuf> {
-            let matches = |path: &&PathBuf| {
-                path.extension()
-                    .is_some_and(|ext| wanted.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted)))
-            };
-            paths.iter().filter(matches).cloned().collect()
-        };
-        let logs = with_extension(&["csv"]);
-        let videos = with_extension(&["mp4", "mov"]);
-        let outputs: Vec<PathBuf> = videos.iter().map(|path| derive_output_path(path, None)).collect();
-        let (earlier, videos): (Vec<_>, Vec<_>) = videos.into_iter().partition(|path| outputs.contains(path));
-
         if logs.is_empty() && videos.is_empty() {
             self.log_lines
                 .push(format!("No videos or dive logs found in {}.", folder.display()));
             return;
         }
-        if !earlier.is_empty() {
+        if earlier_results > 0 {
             self.log_lines
-                .push(format!("Left out {} video(s) made by an earlier run.", earlier.len()));
+                .push(format!("Left out {earlier_results} video(s) made by an earlier run."));
         }
         self.add_logs(logs);
         self.add_clips(videos);
@@ -806,33 +713,17 @@ impl App {
     }
 
     fn add_clips(&mut self, paths: Vec<PathBuf>) {
-        let mut probed: Vec<(Option<i64>, String, PathBuf, ClipPlacement)> = paths
-            .into_iter()
-            .map(|path| {
-                let info = probe_video(&path).ok();
-                let recorded_at = info
-                    .as_ref()
-                    .and_then(|info| info.creation_time)
-                    .map(|t| t.timestamp_millis());
-                let placement = info.map(|info| info.new_placement()).unwrap_or_default();
-                (recorded_at, file_label(&path), path, placement)
-            })
-            .collect();
-        // Files whose timestamp could not be read fall back to name order
-        // rather than being scattered through the list.
-        probed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
         let mut added = 0;
-        for (_, _, video_path, placement) in probed {
-            if self.entries.iter().any(|e| e.video_path == video_path) {
+        for clip in probe_clips(paths) {
+            if self.entries.iter().any(|e| e.video_path == clip.video_path) {
                 continue;
             }
             self.entries.push(ClipEntry {
-                output_path: derive_output_path(&video_path, None),
-                video_path,
+                output_path: clip.output_path,
+                video_path: clip.video_path,
                 video_sync_sec: 0.0,
                 csv_sync_mmss: String::new(),
-                placement,
+                placement: clip.placement,
             });
             added += 1;
         }
@@ -1512,71 +1403,16 @@ impl App {
     /// Groups the synced clips by dive, logging where each one was placed and
     /// which ones are left out.
     fn plan_dives(&mut self, merge_output: Option<&Path>) -> Vec<DiveRun> {
-        let mut lines = Vec::new();
-        for entry in &self.entries {
-            let name = file_label(&entry.video_path);
-            if entry.placement.ambiguous {
-                lines.push(format!(
-                    "Skipped {name}: it fits several dives. Pick one in the clip table."
-                ));
-            } else if entry.placement.dive.is_none() {
-                lines.push(format!("Skipped {name}: it matches no dive log."));
-            } else if entry.placement.sync.is_none() {
-                lines.push(format!("Skipped {name}: it isn't synced."));
-            }
-        }
-
-        let mut dives = Vec::new();
-        let mut suffixes = Vec::new();
-        for (index, log_entry) in self.logs.iter().enumerate() {
-            let Ok(log) = &log_entry.log else { continue };
-            let log_name = log_entry.name();
-            let mut jobs = Vec::new();
-            for entry in self.entries.iter().filter(|e| e.placement.dive == Some(index)) {
-                let Some(sync) = entry.placement.sync else { continue };
-                let name = file_label(&entry.video_path);
-                lines.push(format!(
-                    "{name} -> starts at dive time {} ({log_name}{})",
-                    format_signed_duration_precise(sync.dive_start_sec),
-                    if sync.from.is_some() { ", auto-sync" } else { "" },
-                ));
-                if entry.placement.is_outside(&log.span()) {
-                    lines.push(format!(
-                        "Warning: {name} lies outside the logged dive. Is it from a different dive?"
-                    ));
-                } else if sync.dive_start_sec < 0.0 {
-                    lines.push(format!(
-                        "Warning: {name} starts before dive time 0:00; its first frames will show no telemetry."
-                    ));
-                }
-                jobs.push(ClipJob {
-                    video_path: entry.video_path.clone(),
-                    output_path: entry.output_path.with_extension("mp4"),
-                    dive_start_sec: sync.dive_start_sec,
-                    video_start_utc: None,
-                });
-            }
-            if !jobs.is_empty() {
-                suffixes.push(log_entry.file_suffix());
-                dives.push(DiveRun {
-                    name: log_name,
-                    log: log.clone(),
-                    jobs,
-                    merge_output: None,
-                });
-            }
-        }
-
-        // Only now is it known whether the combined files need telling apart.
-        if let Some(chosen) = merge_output {
-            let mut taken = Vec::new();
-            for suffix in &suffixes {
-                taken.push(merge_output_for(chosen, suffix, &taken, suffixes.len() > 1));
-            }
-            for (dive, path) in dives.iter_mut().zip(taken) {
-                dive.merge_output = Some(path);
-            }
-        }
+        let clips: Vec<BatchClip> = self
+            .entries
+            .iter()
+            .map(|entry| BatchClip {
+                video_path: entry.video_path.clone(),
+                output_path: entry.output_path.clone(),
+                placement: entry.placement,
+            })
+            .collect();
+        let (dives, lines) = plan_runs(&self.logs, &clips, merge_output);
         self.log_lines.extend(lines);
         dives
     }
@@ -1588,240 +1424,39 @@ fn run_worker(
     tx: &Sender<WorkerEvent>,
     ctx: &egui::Context,
 ) -> Result<bool, String> {
-    let WorkerConfig { mut dives, options } = config;
-
-    // Probed up front, so the bar covers the whole run and not each dive.
-    let mut progress = RunProgress::default();
-    for job in dives.iter().flat_map(|dive| &dive.jobs) {
-        // A clip that can't be read is reported when its turn comes.
-        let info = probe_video(&job.video_path).ok();
-        let frames = info.and_then(|info| info.estimated_frames).unwrap_or(0).max(1);
-        progress.clip_frames.insert(job.video_path.clone(), frames);
-        progress.total_frames += frames;
-    }
-
-    // A run can take hours, so one broken file mustn't cost the rest of it.
-    let mut failed = Vec::new();
-    let total = dives.len();
-    let several = total > 1;
-    for dive in &mut dives {
-        if several {
-            let _ = tx.send(WorkerEvent::Log(format!("Dive {}:", dive.name)));
-        }
-        // Combining the previous dive left its own label behind.
-        let _ = tx.send(WorkerEvent::Status("Processing...".to_string()));
-        let dive_frames: u64 = dive.jobs.iter().map(|job| progress.clip_frames[&job.video_path]).sum();
-        let frames_after = progress.done_frames + dive_frames;
-        match run_dive(dive, &options, &mut progress, cancel_flag, tx, ctx) {
-            Ok(true) => {}
-            Ok(false) => return Ok(false),
-            Err(e) if several => {
-                let _ = tx.send(WorkerEvent::Log(format!("Error: {e}")));
-                failed.push(dive.name.clone());
-            }
-            Err(e) => return Err(e),
-        }
-        progress.done_frames = frames_after;
-    }
-    if failed.is_empty() {
-        Ok(true)
-    } else {
-        Err(format!(
-            "{} of {total} dives had errors, see above: {}",
-            failed.len(),
-            failed.join("; ")
-        ))
-    }
-}
-
-/// Frame counts across the whole run, for one continuous progress bar.
-#[derive(Default)]
-struct RunProgress {
-    clip_frames: HashMap<PathBuf, u64>,
-    total_frames: u64,
-    done_frames: u64,
-}
-
-/// Processes one dive's clips and combines them if asked to. `Ok(false)`
-/// means cancelled. A clip that fails doesn't stop the dive's others, unless
-/// they were to be combined: that video would have a hole in it.
-fn run_dive(
-    dive: &mut DiveRun,
-    options: &ProcessingOptions,
-    progress: &mut RunProgress,
-    cancel_flag: &Arc<AtomicBool>,
-    tx: &Sender<WorkerEvent>,
-    ctx: &egui::Context,
-) -> Result<bool, String> {
-    let DiveRun {
-        log,
-        jobs,
-        merge_output,
-        ..
-    } = dive;
-
-    // Planning the merge both orders the jobs by dive time and redirects
-    // them to scratch part files, so the loop below already writes the
-    // parts in the order they will be joined.
-    let plan = match &merge_output {
-        Some(path) => Some(plan_merge(jobs, path).map_err(|e| e.to_string())?),
-        None => None,
-    };
-    // A failed or cancelled merged run keeps its finished parts rather than
-    // deleting them, so the message has to say where they ended up.
-    let parts_note = |plan: Option<&MergePlan>| match plan {
-        Some(plan) => format!("\nPartial results kept in: {}", plan.parts_dir.display()),
-        None => String::new(),
-    };
-
-    let total = jobs.len();
-    let total_frames_all = progress.total_frames;
-    let mut failed = Vec::new();
-
-    for (idx, job) in jobs.iter().enumerate() {
-        let _ = tx.send(WorkerEvent::Log(format!(
-            "[{}/{}] {} -> {}",
-            idx + 1,
-            total,
-            job.video_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            job.output_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-        )));
-        ctx.request_repaint();
-
-        let clip_total = progress.clip_frames[&job.video_path];
-        let base_done_frames = progress.done_frames;
-
-        let tx_progress = tx.clone();
-        let ctx_progress = ctx.clone();
-        let tx_encoder = tx.clone();
-        let mut last_instant = std::time::Instant::now();
-        let mut last_done: u64 = 0;
-        let result = process_clip(
-            job,
-            &log.samples,
-            &log.times,
-            options,
-            cancel_flag,
-            move |done, total_reported| {
-                let effective_total = if total_reported > 0 { total_reported } else { clip_total };
-                let effective_done = done.min(effective_total);
-                let global_done = base_done_frames + effective_done;
-                let percent = (global_done as f64 * 100.0 / total_frames_all as f64) as f32;
-                let _ = tx_progress.send(WorkerEvent::Progress(percent));
-
-                // Skip the final call: it fires after the encoder has been
-                // awaited (mp4 finalization), so its elapsed time includes that
-                // wait rather than just frame processing, which would read as a
-                // bogus last-moment slowdown.
-                let is_final_call = total_reported > 0 && done >= total_reported;
-                let elapsed = last_instant.elapsed().as_secs_f64();
-                if !is_final_call && elapsed >= 0.1 {
-                    let fps = done.saturating_sub(last_done) as f64 / elapsed;
-                    let _ = tx_progress.send(WorkerEvent::Fps(fps));
-                    last_instant = std::time::Instant::now();
-                    last_done = done;
-                }
-
-                ctx_progress.request_repaint();
-            },
-            move |info: &EncoderInfo| {
-                let _ = tx_encoder.send(WorkerEvent::Encoder(info.describe()));
-            },
-        );
-        let completed = match result {
-            Ok(completed) => completed,
-            Err(e) => {
-                let name = file_label(&job.video_path);
-                if plan.is_some() || total == 1 {
-                    return Err(format!("{name}: {e}{}", parts_note(plan.as_ref())));
-                }
-                let _ = tx.send(WorkerEvent::Log(format!("Error: {name}: {e}")));
-                failed.push(name);
-                progress.done_frames += clip_total;
-                continue;
-            }
+    // Combining a dive's clips isn't per-frame work, so it gets its own label
+    // and bar, which the next dive has to take back.
+    let mut combining = false;
+    process_runs(config.dives, &config.options, cancel_flag, |event| {
+        let was_combining = std::mem::replace(&mut combining, matches!(event, BatchEvent::Combining { .. }));
+        let send = |event| {
+            let _ = tx.send(event);
         };
-
-        if !completed {
-            let _ = tx.send(WorkerEvent::Log(format!(
-                "Cancelled: processing stopped.{}",
-                parts_note(plan.as_ref())
-            )));
-            return Ok(false);
-        }
-
-        progress.done_frames += clip_total;
-        let percent = (progress.done_frames as f64 * 100.0 / total_frames_all as f64) as f32;
-        let _ = tx.send(WorkerEvent::Progress(percent));
-        let _ = tx.send(WorkerEvent::Log(format!(
-            "[{}/{}] Done: {}",
-            idx + 1,
-            total,
-            job.output_path.display()
-        )));
-    }
-
-    if let (Some(plan), Some(merge_output)) = (&plan, &merge_output) {
-        let _ = tx.send(WorkerEvent::Log(format!(
-            "Combining {total} clip(s) into {}...",
-            merge_output.display()
-        )));
-        let _ = tx.send(WorkerEvent::Fps(0.0));
-        let _ = tx.send(WorkerEvent::Progress(0.0));
-        let _ = tx.send(WorkerEvent::Status("Combining clips...".to_string()));
-        ctx.request_repaint();
-
-        let tx_merge = tx.clone();
-        let ctx_merge = ctx.clone();
-        let mut last_sent = std::time::Instant::now();
-        // The merge reports its position ten times a second; repainting the
-        // UI that often for a bar that moves slowly is wasted work.
-        let merged = finish_merge(
-            plan,
-            merge_output,
-            options.mode,
-            options,
-            cancel_flag,
-            move |done, total| {
-                if total <= 0.0 || (last_sent.elapsed().as_secs_f64() < 0.25 && done < total) {
-                    return;
+        match event {
+            BatchEvent::Log(line) => send(WorkerEvent::Log(line)),
+            BatchEvent::Encoder { description, .. } => send(WorkerEvent::Encoder(description)),
+            BatchEvent::Frames { fps, percent, .. } => {
+                send(WorkerEvent::Progress(percent));
+                if let Some(fps) = fps {
+                    send(WorkerEvent::Fps(fps));
                 }
-                let _ = tx_merge.send(WorkerEvent::Progress((done * 100.0 / total).min(100.0) as f32));
-                let _ = tx_merge.send(WorkerEvent::Status(format!(
-                    "Combining clips... {} / {}",
-                    format_duration(done.min(total)),
-                    format_duration(total)
-                )));
-                ctx_merge.request_repaint();
-                last_sent = std::time::Instant::now();
-            },
-        )
-        .map_err(|e| format!("{e}{}", parts_note(Some(plan))))?;
-        if !merged {
-            let _ = tx.send(WorkerEvent::Log(format!(
-                "Cancelled: combining stopped.{}",
-                parts_note(Some(plan))
-            )));
-            return Ok(false);
+            }
+            BatchEvent::Combining { done_sec, total_sec } => {
+                let position = if total_sec > 0.0 {
+                    format!(" {} / {}", format_duration(done_sec), format_duration(total_sec))
+                } else {
+                    String::new()
+                };
+                send(WorkerEvent::Fps(0.0));
+                send(WorkerEvent::Progress((done_sec * 100.0 / total_sec.max(0.001)) as f32));
+                send(WorkerEvent::Status(format!("Combining clips...{position}")));
+            }
         }
-        let _ = tx.send(WorkerEvent::Log(format!("Done: {}", merge_output.display())));
-    }
-
-    if failed.is_empty() {
-        Ok(true)
-    } else {
-        Err(format!(
-            "{} of {total} clips failed: {}",
-            failed.len(),
-            failed.join(", ")
-        ))
-    }
+        if was_combining && !combining {
+            send(WorkerEvent::Status("Processing...".to_string()));
+        }
+        ctx.request_repaint();
+    })
 }
 
 #[cfg(test)]

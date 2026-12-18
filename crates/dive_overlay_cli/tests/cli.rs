@@ -142,3 +142,141 @@ fn missing_csv_fails_with_clear_error() {
         .arg(&clip);
     cmd.assert().failure();
 }
+
+fn write_dives(path: &Path, dives: &[(u32, &str)]) {
+    let mut csv = "dive number,date,time,sample time (min),sample depth (m)\n".to_string();
+    for (number, start) in dives {
+        for (elapsed, depth) in [("0:00", 1), ("5:00", 5), ("60:00", 0)] {
+            csv += &format!("{number},2026-09-06,{start},{elapsed},{depth}\n");
+        }
+    }
+    std::fs::write(path, csv).unwrap();
+}
+
+/// Two dives' clips, filmed with a camera 3 minutes ahead of the dive
+/// computer, and one clip from between the dives.
+fn make_day(name: &str) -> PathBuf {
+    let dir = make_dir(name);
+    for (clip, clock) in [
+        ("a.mp4", "10:05:00"),
+        ("b.mp4", "10:10:00"),
+        ("between.mp4", "12:00:00"),
+        ("c.mp4", "14:13:00"),
+    ] {
+        synth_clip_with_timecode(
+            &dir,
+            clip,
+            1,
+            5,
+            &format!("2026-09-06T{clock}Z"),
+            &format!("{clock}:00"),
+        );
+    }
+    dir
+}
+
+fn run(args: &[&str], paths: &[(&str, &Path)]) -> (bool, String, String) {
+    let mut cmd = Command::cargo_bin("dive_overlay_cli").unwrap();
+    cmd.args(args);
+    for (flag, path) in paths {
+        cmd.arg(flag).arg(path);
+    }
+    let output = cmd.output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    (output.status.success(), text(&output.stdout), text(&output.stderr))
+}
+
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_folder_is_synced_from_one_clip_and_combined_per_dive() {
+    let dir = make_day("folder");
+    write_dives(&dir.join("day.csv"), &[(7, "10:00:00"), (8, "14:00:00")]);
+    std::fs::write(dir.join("shopping.csv"), "item,price\nmask,50\n").unwrap();
+    let before = file_names(&dir);
+    let merged = dir.join("out.mp4");
+    let args = ["--clip", "a.mp4|0.5|2:00.5", "--mode", "subtitles"];
+    let paths = [("--folder", dir.as_path()), ("--merge-output", merged.as_path())];
+
+    let (ok, stdout, stderr) = run(&[&args[..], &["--dry-run"]].concat(), &paths);
+    assert!(ok, "{stderr}");
+    for expected in [
+        "a.mp4 -> starts at dive time 02:00 (day.csv, dive 7)",
+        "b.mp4 -> starts at dive time 07:00 (day.csv, dive 7, auto-sync)",
+        "c.mp4 -> starts at dive time 10:00 (day.csv, dive 8, auto-sync)",
+        "Skipped between.mp4: it matches no dive log",
+        "out_day_7.mp4 (2 clip(s), day.csv, dive 7)",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected:?} in:\n{stdout}");
+    }
+    assert!(stderr.contains("left out shopping.csv"), "{stderr}");
+    assert_eq!(file_names(&dir), before);
+
+    let (ok, _, stderr) = run(&args, &paths);
+    assert!(ok, "{stderr}");
+    let srt = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    assert!(srt("out_day_7.srt").contains("Dive time: 07:00\nDepth: 5.0 m"));
+    assert!(srt("out_day_8.srt").contains("Dive time: 10:00\nDepth: 5.0 m"));
+    assert!(dir.join("out_day_7.mp4").exists() && dir.join("out_day_8.mp4").exists());
+    assert!(!dir.join("a_overlay.mp4").exists());
+}
+
+#[test]
+fn several_csvs_and_a_broken_clip() {
+    let dir = make_day("several_csvs");
+    write_dives(&dir.join("one.csv"), &[(1, "10:00:00")]);
+    write_dives(&dir.join("two.csv"), &[(2, "14:00:00")]);
+    let broken = dir.join("broken.mp4");
+    std::fs::write(&broken, "not a video").unwrap();
+    let spec = |name: &str, sync: &str| format!("{}|0|{sync}", dir.join(name).display());
+    let logs = [("--csv", dir.join("one.csv")), ("--csv", dir.join("two.csv"))];
+    let logs: Vec<(&str, &Path)> = logs.iter().map(|(flag, path)| (*flag, path.as_path())).collect();
+
+    // With --auto-sync only the base clip's sync point counts.
+    let (a, c) = (spec("a.mp4", "2:00"), spec("c.mp4", "0:00"));
+    let base = dir.join("a.mp4").display().to_string();
+    let args = [
+        "--clip",
+        &a,
+        "--clip",
+        &c,
+        "--auto-sync",
+        "--base-clip",
+        &base,
+        "--dry-run",
+    ];
+    let (ok, stdout, stderr) = run(&args, &logs);
+    assert!(ok, "{stderr}");
+    assert!(
+        stdout.contains("c.mp4 -> starts at dive time 10:00 (two.csv, auto-sync)"),
+        "{stdout}"
+    );
+
+    // One CSV, so every clip belongs to it; the broken one is reported.
+    let (bad, good) = (spec("broken.mp4", "1:00"), spec("a.mp4", "2:00"));
+    let (ok, _, stderr) = run(&["--clip", &bad, "--clip", &good], &logs[..1]);
+    assert!(!ok);
+    assert!(stderr.contains("1 of 2 clips failed: broken.mp4"), "{stderr}");
+    assert!(dir.join("a_overlay.mp4").exists());
+}
+
+#[test]
+fn without_a_synced_clip_nothing_is_rendered() {
+    let dir = make_day("unsynced");
+    write_dives(&dir.join("day.csv"), &[(7, "10:00:00"), (8, "14:00:00")]);
+    let (ok, stdout, stderr) = run(&[], &[("--folder", &dir)]);
+    assert!(!ok);
+    assert!(
+        stdout.contains("b.mp4: it isn't synced. The clocks say it starts at dive time 10:00"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("No clip is synced"), "{stderr}");
+    assert!(!dir.join("b_overlay.mp4").exists());
+}

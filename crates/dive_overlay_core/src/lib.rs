@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod clip_clock;
 pub mod csv_data;
 pub mod dives;

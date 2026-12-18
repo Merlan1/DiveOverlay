@@ -14,7 +14,7 @@ pub enum CoreError {
     NoHeader,
     #[error("CSV contains no usable samples")]
     NoSamples,
-    #[error("CSV contains {0} dives. Export them to separate files, or use the GUI, which keeps them apart")]
+    #[error("CSV contains {0} dives where only one is expected")]
     SeveralDives(usize),
     #[error("No time column found (e.g. 'sample time (min)')")]
     MissingTimeColumn,

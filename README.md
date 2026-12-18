@@ -31,7 +31,7 @@ Binaries land in `target/release/dive_overlay_cli(.exe)` and `target/release/div
 
 ## CSV format
 
-Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Columns may be separated by commas, semicolons or tabs, and decimals may use a point or a comma. Elapsed time is `mm:ss` or `hh:mm:ss`; a plain number counts as minutes if the header contains `(min)`, otherwise as seconds. The CLI takes one dive per CSV; the GUI also reads files with several. Use `--column-map` to override auto-detection.
+Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Columns may be separated by commas, semicolons or tabs, and decimals may use a point or a comma. Elapsed time is `mm:ss` or `hh:mm:ss`; a plain number counts as minutes if the header contains `(min)`, otherwise as seconds. A file may hold several dives. Use `--column-map` to override auto-detection.
 
 ## Usage
 
@@ -62,6 +62,28 @@ With several clips:
 - **Auto-sync the other clips from their recording times** (on by default) — sync one clip by hand; the others follow from how much later they started recording. This reaches across dives if the logs have a date and time, to within about a second, as long as it's the same camera and dive computer and neither clock was changed in between. Syncing another clip by hand overrides it, and the clips recorded nearest to it in the same dive then follow that one; clear its **CSV sync** field to undo.
 - **No synced clip yet?** The preview suggests the dive time according to the clocks, and **Use** accepts it. Camera and dive computer are easily minutes apart, so check it against the picture. Suggestions you haven't accepted are never exported.
 - **Add clips...** imports any number of clips at once, in recording order.
+
+### CLI — a whole day at once
+
+Point it at a folder, sync one clip, and the rest follows from the recording times, like in the GUI:
+
+```bash
+cargo run --release --bin dive_overlay_cli -- \
+  --folder "D:/Dives/lake-day" \
+  --clip "GX010046.MP4|3.0|0:35" \
+  --merge-output D:/Dives/lake-day.mp4 --dry-run
+```
+
+`--dry-run` only shows which clip goes to which dive, at what time, and which files would be written. Check that, then run it again without the flag.
+
+- All videos in the folder are used, except `<video_stem>_overlay.mp4` results of an earlier run. Subfolders are left out.
+- All CSVs in the folder are used, unless you name the ones you want with `--csv` (repeatable). That also settles clips that fit several overlapping logs, such as a buddy's.
+- `--clip` gives a clip's sync point, see below. Its path may be relative to the folder. Sync more clips if a dive is off: each of the others follows the nearest one, preferably of its own dive.
+- With `--merge-output` and several dives, each gets its own file with the log's name appended (`lake-day_Dive1.mp4`).
+- Clips without a dive or a sync point are skipped, and the output says why. If no clip is synced, nothing is rendered.
+- If a clip can't be processed, the run goes on with the next one and the exit code is 1 at the end. When clips are being combined, only that dive's video is left out.
+
+Several `--csv`, or one that holds several dives, work without `--folder` too: list the clips with `--clip`.
 
 ### CLI — single clip
 
@@ -95,7 +117,7 @@ Instead of syncing every clip manually, sync one base clip and let the rest be d
 cargo run --release --bin dive_overlay_cli -- \
   --csv dive.csv \
   --clip "clip1.mp4|0|10:00" --clip "clip2.mp4|0|0:00" \
-  --auto-sync --base-clip clip1.mp4 --base-video-sync-sec 0
+  --auto-sync --base-clip clip1.mp4
 ```
 
 The base clip's own `csv_sync_mmss` (`10:00` above) is the anchor; the other clips' values are ignored and recomputed. `video_sync_sec` is assumed identical across clips (e.g. "film the dive computer for the first few seconds of every clip") — only `csv_sync_sec` is shifted per clip.
@@ -131,6 +153,9 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 
 | Flag | Description |
 | --- | --- |
+| `--csv dive.csv` | Dive log; repeatable, optional with `--folder` |
+| `--folder DIR` | Process every video in a folder, see above |
+| `--dry-run` | Only show what would be done |
 | `--output out.mp4` | Custom output filename |
 | `--fields time,depth,temp,pressure,hr` | Which values are displayed |
 | `--column-map time=TIME,depth=Depth` | Manual CSV column mapping (keys: `time`, `depth`, `temp`, `pressure`, `hr`, plus `date`/`clock` for the wall-clock columns) |
@@ -142,7 +167,7 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--show-graph` | Small depth-profile graph (overlay mode only) |
 | `--interpolate` | Smoothly interpolates field values between samples (cubic spline) instead of carrying the last known reading forward |
 | `--mode overlay\|subtitles` | See [Output modes](#output-modes) above |
-| `--auto-sync`, `--base-clip`, `--base-video-sync-sec` | Automatic sync, see above |
+| `--auto-sync`, `--base-clip` | Automatic sync, see above |
 
 Allowed fields: `time`, `depth`, `temp`, `pressure`, `hr`.
 
