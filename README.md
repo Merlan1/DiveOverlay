@@ -2,7 +2,7 @@
 
 Overlays dive-computer CSV telemetry (depth, temperature, pressure, heart rate, dive time) onto video. Supports multiple clips with gaps, per-clip sync points, automatic sync via each MP4's recording time, and combining all of a dive's clips into one video.
 
-![Overlay example](screenshots/Preview.png)
+![A pike filmed underwater, with dive time, depth and temperature in the top left corner and the dive's depth profile in the bottom left](screenshots/overlay.jpg)
 
 ## Output modes
 
@@ -43,6 +43,8 @@ cargo run --release --bin dive_overlay_gui
 
 Add your dive logs and clips, set fields, choose a mode and codec/preset/hardware acceleration, sync one clip, then start processing.
 
+![The main window with three dive logs and 22 clips: one clip is synced by hand, the others are placed automatically](screenshots/gui.png)
+
 **Several dives at once:** add a whole day's CSVs and clips together. Each clip is assigned to the dive it was filmed on by comparing the camera's clock with the CSV's date and time columns (within 2 minutes; once a clip is synced, the difference between the two clocks is corrected for); change it in the clip table's **Dive** column if needed. Clips that match no dive or aren't synced are skipped, and the log says so. Each CSV must contain the dive's samples (its profile); one-line dive summaries are rejected.
 
 **Sync preview** (select a clip → *Sync preview*) walks the two steps in order:
@@ -50,11 +52,14 @@ Add your dive logs and clips, set fields, choose a mode and codec/preset/hardwar
 1. The `-1 min … +1 min` buttons scrub the **video sync point** and re-seek the clip. Use them to land on the frame where the dive computer is readable; the readout shows the position and the clip length, and scrubbing stops at both ends of the video.
 2. Type the dive time the computer reads in that frame into the **CSV sync** field. The overlay redraws as you type, so you can check it against what's on screen — if the two agree, the clip is synced.
 
-Two checkboxes handle multi-clip dives:
+![The sync preview: the dive computer in the frame reads 0:35, the same as the CSV sync field and the overlay](screenshots/sync-preview.jpg)
+
+With several clips:
 
 - **Combine each dive's clips into one video** — same behavior as `--merge-output` below: clips are sorted by dive time, joined back-to-back, and only the combined file is kept. With several dives, each gets its own file with the log's name appended (`day_TG1.mp4`).
 - **Auto-sync the other clips from their recording times** (on by default) — sync one clip by hand; the others follow from how much later they started recording. This reaches across dives if the logs have a date and time, to within about a second, as long as it's the same camera and dive computer and neither clock was changed in between. Syncing another clip by hand overrides it, and the clips recorded nearest to it in the same dive then follow that one; clear its **CSV sync** field to undo.
-- **No synced clip yet?** The preview suggests the dive time according to the clocks, and **Use** accepts it. Camera and dive computer are easily minutes apart, so check it against the picture. Suggestions you haven't accepted are never exported. **Add clips...** imports a whole dive's clips at once, in recording order.
+- **No synced clip yet?** The preview suggests the dive time according to the clocks, and **Use** accepts it. Camera and dive computer are easily minutes apart, so check it against the picture. Suggestions you haven't accepted are never exported.
+- **Add clips...** imports any number of clips at once, in recording order.
 
 ### CLI — single clip
 
