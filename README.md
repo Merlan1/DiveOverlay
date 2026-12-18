@@ -56,7 +56,7 @@ Add your dive logs and clips, set fields, choose a mode and codec/preset/hardwar
 
 With several clips:
 
-- **Combine each dive's clips into one video** — same behavior as `--merge-output` below: clips are sorted by dive time, joined back-to-back, and only the combined file is kept. With several dives, each gets its own file with the log's name appended (`day_TG1.mp4`).
+- **Combine each dive's clips into one video** — same behavior as `--merge-output` below: clips are sorted by dive time, joined back-to-back, and only the combined file is kept. With several dives, each gets its own file with the log's name appended (`day_Dive1.mp4`).
 - **Auto-sync the other clips from their recording times** (on by default) — sync one clip by hand; the others follow from how much later they started recording. This reaches across dives if the logs have a date and time, to within about a second, as long as it's the same camera and dive computer and neither clock was changed in between. Syncing another clip by hand overrides it, and the clips recorded nearest to it in the same dive then follow that one; clear its **CSV sync** field to undo.
 - **No synced clip yet?** The preview suggests the dive time according to the clocks, and **Use** accepts it. Camera and dive computer are easily minutes apart, so check it against the picture. Suggestions you haven't accepted are never exported.
 - **Add clips...** imports any number of clips at once, in recording order.
