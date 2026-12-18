@@ -41,11 +41,11 @@ Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m
 cargo run --release --bin dive_overlay_gui
 ```
 
-Add your dive logs and clips, set fields, choose a mode and codec/preset/hardware acceleration, sync one clip, then start processing.
+Add your dive logs and clips (**Add folder...** takes every video and CSV in a folder at once), set fields, choose a mode and codec/preset/hardware acceleration, sync one clip, then start processing.
 
 ![The main window with three dive logs and 22 clips: one clip is synced by hand, the others are placed automatically](screenshots/gui.png)
 
-**Several dives at once:** add a whole day's CSVs and clips together. Each clip is assigned to the dive it was filmed on by comparing the camera's clock with the CSV's date and time columns (within 2 minutes; once a clip is synced, the difference between the two clocks is corrected for); change it in the clip table's **Dive** column if needed. Clips that match no dive or aren't synced are skipped, and the log says so. A CSV may hold several dives: they are told apart by dive number or start time and listed separately, and their combined videos are named after the dive number (`day_all_49.mp4`). It must contain the dives' samples (their profiles); one-line dive summaries are rejected.
+**Several dives at once:** add a whole day's CSVs and clips together. Each clip is assigned to the dive it was filmed on by comparing the camera's clock with the CSV's date and time columns (within 2 minutes; once a clip is synced, the difference between the two clocks is corrected for); change it in the clip table's **Dive** column if needed. Clips that match no dive, or several overlapping ones, are listed above the table for you to assign. Clips without a dive or a sync point are skipped, and the log says so. A CSV may hold several dives: they are told apart by dive number or start time and listed separately, and their combined videos are named after the dive number (`day_all_49.mp4`). It must contain the dives' samples (their profiles); one-line dive summaries are rejected.
 
 If a clip can't be processed, the log says why and the run goes on with the next one. When clips are being combined, only that dive's video is left out.
 

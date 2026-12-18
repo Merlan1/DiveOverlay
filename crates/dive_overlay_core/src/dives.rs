@@ -120,12 +120,22 @@ pub struct ClipPlacement {
     pub dive: Option<usize>,
     /// The user settled which dive this is (`None` included), so it's kept.
     pub dive_fixed: bool,
+    /// Set while `dive` is `None` because several dives fit equally well.
+    pub ambiguous: bool,
     pub sync: Option<ClipSync>,
 }
 
 impl ClipPlacement {
     pub fn is_synced_by_hand(&self) -> bool {
         self.sync.is_some_and(|sync| sync.from.is_none())
+    }
+
+    fn set_match(&mut self, matched: DiveMatch) {
+        self.ambiguous = matched == DiveMatch::Several;
+        self.dive = match matched {
+            DiveMatch::One(dive) => Some(dive),
+            DiveMatch::None | DiveMatch::Several => None,
+        };
     }
 
     /// Whether the synced clip misses the logged dive entirely, which usually
@@ -154,13 +164,16 @@ impl ClipPlacement {
 /// any change. `dives` holds `None` for logs that couldn't be read, so the
 /// caller's indices stay valid.
 pub fn place_clips(dives: &[Option<DiveSpan>], clips: &mut [ClipPlacement], auto_sync: bool) {
+    for clip in clips.iter_mut().filter(|clip| clip.dive_fixed) {
+        clip.ambiguous = false;
+    }
     // Hand-synced clips first: they tell how far the clocks are apart, which
     // the others are then matched with. A sync point is a time in one
     // particular dive, so a clip that has both keeps that dive.
     for clip in clips.iter_mut().filter(|clip| clip.is_synced_by_hand()) {
         if !clip.dive_fixed && clip.dive.is_none() {
             let start = clip.recording.local_start_sec(clip.fallback_utc_offset_sec);
-            clip.dive = match_dive(dives, start, clip.duration_sec);
+            clip.set_match(match_dive(dives, start, clip.duration_sec));
         }
     }
     for index in 0..clips.len() {
@@ -168,7 +181,8 @@ pub fn place_clips(dives: &[Option<DiveSpan>], clips: &mut [ClipPlacement], auto
         if !clip.dive_fixed && !clip.is_synced_by_hand() {
             let start = dive_clock_start(dives, clips, index)
                 .or_else(|| clip.recording.local_start_sec(clip.fallback_utc_offset_sec));
-            clips[index].dive = match_dive(dives, start, clip.duration_sec);
+            let matched = match_dive(dives, start, clip.duration_sec);
+            clips[index].set_match(matched);
         }
     }
     for index in 0..clips.len() {
@@ -207,20 +221,39 @@ fn dive_clock_start(dives: &[Option<DiveSpan>], clips: &[ClipPlacement], index: 
         .map(|(base_start, delta)| base_start + delta)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DiveMatch {
+    None,
+    One(usize),
+    Several,
+}
+
 /// The dive a clip was filmed on, given its wall-clock start. Clips that fit
-/// none stay unassigned rather than being guessed at.
-fn match_dive(dives: &[Option<DiveSpan>], start_local_sec: Option<f64>, duration_sec: f64) -> Option<usize> {
+/// none, or several, are left to the user rather than being guessed at.
+fn match_dive(dives: &[Option<DiveSpan>], start_local_sec: Option<f64>, duration_sec: f64) -> DiveMatch {
     let usable = || dives.iter().enumerate().filter_map(|(i, dive)| Some((i, (*dive)?)));
     // With one dive there's nothing to tell apart, and the clocks may be unset.
     if usable().count() == 1 {
-        return usable().next().map(|(i, _)| i);
+        return usable().next().map_or(DiveMatch::None, |(i, _)| DiveMatch::One(i));
     }
-    let start = start_local_sec?;
-    usable()
-        .filter_map(|(i, dive)| Some((i, dive.gap_to(start, duration_sec)?)))
-        .filter(|&(_, gap)| gap <= CLOCK_TOLERANCE_SEC)
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
+    let Some(start) = start_local_sec else {
+        return DiveMatch::None;
+    };
+    let mut near: Vec<(usize, DiveSpan, f64)> = usable()
+        .filter_map(|(i, dive)| Some((i, dive, dive.gap_to(start, duration_sec)?)))
+        .filter(|&(_, _, gap)| gap <= CLOCK_TOLERANCE_SEC)
+        .collect();
+    // A dive the clip falls into beats one it merely comes close to.
+    if near.iter().any(|&(_, _, gap)| gap == 0.0) {
+        near.retain(|&(_, _, gap)| gap == 0.0);
+    }
+    match near.first() {
+        None => DiveMatch::None,
+        // The same dive loaded twice, say on its own and in a file with the
+        // whole day, is no reason to ask.
+        Some(&(i, dive, _)) if near.iter().all(|&(_, other, _)| other == dive) => DiveMatch::One(i),
+        Some(_) => DiveMatch::Several,
+    }
 }
 
 /// Places a clip by how long after (or before) the nearest hand-synced clip it
@@ -300,6 +333,37 @@ mod tests {
         place_clips(&dives(), &mut clips, true);
         // 12:00 is between the dives; 09:57:36 ends 84 s before the first.
         assert_eq!(clips.map(|c| c.dive), [Some(0), Some(1), None, Some(0)]);
+    }
+
+    #[test]
+    fn clips_that_fit_several_dives_are_left_to_the_user() {
+        // A buddy's log overlaps the first dive's second half.
+        let mut overlapping = dives();
+        overlapping.push(Some(DiveSpan {
+            start_local_sec: Some(10.5 * HOUR),
+            end_sec: HOUR,
+        }));
+        let mut clips = [clip(10.2), clip(10.7), clip(11.2), clip(12.0)];
+        place_clips(&overlapping, &mut clips, true);
+        assert_eq!(clips.map(|c| c.dive), [Some(0), None, Some(2), None]);
+        assert_eq!(clips.map(|c| c.ambiguous), [false, true, false, false]);
+
+        // Settled once the user picks one, or the other log is gone.
+        clips[1].dive = Some(2);
+        clips[1].dive_fixed = true;
+        place_clips(&overlapping, &mut clips, true);
+        assert_eq!((clips[1].dive, clips[1].ambiguous), (Some(2), false));
+        clips[1].dive_fixed = false;
+        place_clips(&dives(), &mut clips, true);
+        assert_eq!((clips[1].dive, clips[1].ambiguous), (Some(0), false));
+    }
+
+    #[test]
+    fn the_same_dive_loaded_twice_is_not_ambiguous() {
+        let twice = [dives(), dives()].concat();
+        let mut clips = [clip(10.5), clip(13.5)];
+        place_clips(&twice, &mut clips, true);
+        assert_eq!(clips.map(|c| c.dive), [Some(0), Some(1)]);
     }
 
     #[test]

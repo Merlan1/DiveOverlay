@@ -416,7 +416,18 @@ impl App {
     }
 
     fn ui_general(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Dive Data Overlay");
+        ui.horizontal(|ui| {
+            ui.heading("Dive Data Overlay");
+            let button = ui.button("Add folder...");
+            if button
+                .on_hover_text("Adds all videos and dive logs in a folder")
+                .clicked()
+            {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.add_folder(&folder);
+                }
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("Dive logs (CSV):");
             if ui.button("Add logs...").clicked() {
@@ -563,6 +574,47 @@ impl App {
         self.update_clips();
     }
 
+    /// Adds every video and CSV in a folder, leaving out subfolders and the
+    /// videos an earlier run put there.
+    fn add_folder(&mut self, folder: &Path) {
+        let files = match std::fs::read_dir(folder) {
+            Ok(entries) => entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file()),
+            Err(e) => {
+                self.log_lines
+                    .push(format!("Error: couldn't read {}: {e}", folder.display()));
+                return;
+            }
+        };
+        let mut paths: Vec<PathBuf> = files.collect();
+        paths.sort();
+        let with_extension = |wanted: &[&str]| -> Vec<PathBuf> {
+            let matches = |path: &&PathBuf| {
+                path.extension()
+                    .is_some_and(|ext| wanted.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted)))
+            };
+            paths.iter().filter(matches).cloned().collect()
+        };
+        let logs = with_extension(&["csv"]);
+        let videos = with_extension(&["mp4", "mov"]);
+        let outputs: Vec<PathBuf> = videos.iter().map(|path| derive_output_path(path, None)).collect();
+        let (earlier, videos): (Vec<_>, Vec<_>) = videos.into_iter().partition(|path| outputs.contains(path));
+
+        if logs.is_empty() && videos.is_empty() {
+            self.log_lines
+                .push(format!("No videos or dive logs found in {}.", folder.display()));
+            return;
+        }
+        if !earlier.is_empty() {
+            self.log_lines
+                .push(format!("Left out {} video(s) made by an earlier run.", earlier.len()));
+        }
+        self.add_logs(logs);
+        self.add_clips(videos);
+    }
+
     /// Re-reads every log, picking up a changed column mapping or file.
     /// Entries stay where they are, since clips refer to them by index.
     fn reload_logs(&mut self) {
@@ -638,7 +690,12 @@ impl App {
     /// A clip's place in its dive for the table, and whether that looks wrong.
     fn describe_clip(&self, entry: &ClipEntry) -> (String, bool) {
         let Some(span) = entry.placement.dive.and_then(|dive| self.logs.get(dive)?.span()) else {
-            return ("-".to_string(), false);
+            let text = if entry.placement.ambiguous {
+                "Fits several dives, pick one"
+            } else {
+                "-"
+            };
+            return (text.to_string(), entry.placement.ambiguous);
         };
         let Some(sync) = entry.placement.sync else {
             let text = match entry.placement.suggested_start_sec(&span) {
@@ -658,6 +715,27 @@ impl App {
         let outside = entry.placement.is_outside(&span);
         let warning = if outside { ", outside the log" } else { "" };
         (format!("{} to {}{auto}{warning}", short(start), short(end)), outside)
+    }
+
+    /// Names the clips that need the user to pick their dive, if any.
+    fn unassigned_clips(&self) -> Vec<String> {
+        // Without logs, or if the user chose "None", there's nothing to say.
+        if self.logs.iter().all(|entry| entry.log.is_err()) {
+            return Vec::new();
+        }
+        [(true, "Fits several dives"), (false, "No matching dive")]
+            .iter()
+            .filter_map(|(ambiguous, reason)| {
+                let names: Vec<String> = self
+                    .entries
+                    .iter()
+                    .filter(|e| e.placement.dive.is_none() && !e.placement.dive_fixed)
+                    .filter(|e| e.placement.ambiguous == *ambiguous)
+                    .map(|e| file_label(&e.video_path))
+                    .collect();
+                (!names.is_empty()).then(|| format!("{reason} ({}): {}", names.len(), names.join(", ")))
+            })
+            .collect()
     }
 
     /// The dive time in an unsynced clip's current frame if the camera's and
@@ -800,6 +878,10 @@ impl App {
                 }
             }
         });
+
+        for line in self.unassigned_clips() {
+            ui.colored_label(egui::Color32::from_rgb(184, 92, 0), line);
+        }
 
         struct Row {
             name: String,
@@ -1433,7 +1515,11 @@ impl App {
         let mut lines = Vec::new();
         for entry in &self.entries {
             let name = file_label(&entry.video_path);
-            if entry.placement.dive.is_none() {
+            if entry.placement.ambiguous {
+                lines.push(format!(
+                    "Skipped {name}: it fits several dives. Pick one in the clip table."
+                ));
+            } else if entry.placement.dive.is_none() {
                 lines.push(format!("Skipped {name}: it matches no dive log."));
             } else if entry.placement.sync.is_none() {
                 lines.push(format!("Skipped {name}: it isn't synced."));
@@ -1992,6 +2078,48 @@ mod tests {
             .map(|d| file_label(d.merge_output.as_ref().unwrap()))
             .collect();
         assert_eq!(outputs, ["day_all_8.mp4", "day_all_9.mp4"]);
+    }
+
+    #[test]
+    fn a_folder_is_added_without_earlier_results() {
+        let dir = make_test_dir("folder");
+        write_dive(&dir, "TG1.csv", "10:00:00");
+        write_dive(&dir, "TG2.CSV", "14:00:00");
+        // Overlaps the second dive, like a buddy's log.
+        write_dive(&dir, "buddy.csv", "14:30:00");
+        for (name, clock) in [("a.mp4", "10:10:00"), ("b.MP4", "14:40:00"), ("c.mov", "12:30:00")] {
+            synth_stamped(&dir, name, clock);
+        }
+        std::fs::copy(dir.join("a.mp4"), dir.join("a_overlay.mp4")).unwrap();
+        // No source next to it, so this one is the user's own file.
+        std::fs::copy(dir.join("a.mp4"), dir.join("my_overlay.mp4")).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if file_label(&entry.path()).starts_with("src_") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        std::fs::create_dir(dir.join("sub.mp4")).unwrap();
+
+        let mut app = App::default();
+        app.add_folder(&dir);
+        app.add_folder(&dir);
+        let mut clips: Vec<_> = app.entries.iter().map(|e| file_label(&e.video_path)).collect();
+        clips.sort();
+        assert_eq!(clips, ["a.mp4", "b.MP4", "c.mov", "my_overlay.mp4"]);
+        assert_eq!(app.logs.len(), 3);
+        assert_eq!(
+            app.unassigned_clips(),
+            ["Fits several dives (1): b.MP4", "No matching dive (1): c.mov"]
+        );
+
+        let b = app
+            .entries
+            .iter()
+            .position(|e| e.video_path.ends_with("b.MP4"))
+            .unwrap();
+        app.choose_dive(b, Some(2));
+        assert_eq!(app.unassigned_clips(), ["No matching dive (1): c.mov"]);
+        assert_eq!(app.describe_clip(&app.entries[b]).0, "Not synced (clocks say 10:00)");
     }
 
     #[test]
