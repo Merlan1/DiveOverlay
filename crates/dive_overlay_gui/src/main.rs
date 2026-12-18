@@ -16,11 +16,12 @@ use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, Di
 use dive_overlay_core::ffprobe::probe_video;
 use dive_overlay_core::import::LOG_EXTENSIONS;
 use dive_overlay_core::overlay::{
-    build_overlay_lines, draw_depth_graph, draw_overlay, GraphStyle, OverlayCache, GRAPH_STYLES,
+    build_overlay_lines, draw_depth_graph, draw_overlay, GraphStyle, Look, OverlayCache, GRAPH_STYLES,
 };
 use dive_overlay_core::pipeline::{
     extract_frame_at, Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality, OUTPUT_RESOLUTIONS,
 };
+use dive_overlay_core::units::UNIT_SYSTEMS;
 use dive_overlay_core::RgbImage;
 
 mod update_check;
@@ -191,6 +192,7 @@ struct App {
     show_graph: bool,
     graph_style: GraphStyle,
     interpolate: bool,
+    look: Look,
     mode: OutputMode,
     merge_enabled: bool,
     merge_output: String,
@@ -226,6 +228,7 @@ impl Default for App {
             show_graph: false,
             graph_style: GraphStyle::default(),
             interpolate: false,
+            look: Look::default(),
             mode: OutputMode::Overlay,
             merge_enabled: false,
             merge_output: String::new(),
@@ -373,6 +376,13 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Fields (time,depth,temp,pressure,hr):");
             ui.text_edit_singleline(&mut self.fields);
+            egui::ComboBox::from_id_salt("units")
+                .selected_text(self.look.units.label())
+                .show_ui(ui, |ui| {
+                    for units in UNIT_SYSTEMS {
+                        ui.selectable_value(&mut self.look.units, units, units.label());
+                    }
+                });
         });
         ui.horizontal(|ui| {
             ui.label("Column mapping (e.g. time=TIME,depth=Depth):");
@@ -1245,7 +1255,7 @@ impl App {
         let (samples, times) = (&log.samples, &log.times);
 
         let mut frame = frame.clone();
-        let lines = build_overlay_lines(&fields, samples, times, dive_sec, self.interpolate);
+        let lines = build_overlay_lines(&fields, samples, times, dive_sec, self.interpolate, self.look.units);
         draw_overlay(&mut frame, &lines, &mut OverlayCache::new());
         if self.show_graph {
             draw_depth_graph(
@@ -1254,6 +1264,7 @@ impl App {
                 times,
                 dive_sec,
                 self.graph_style,
+                &self.look,
                 &mut OverlayCache::new(),
             );
         }
@@ -1409,6 +1420,7 @@ impl App {
                 resolution: self.resolution,
                 mode: self.mode,
                 interpolate: self.interpolate,
+                look: self.look,
             },
         };
 

@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 
+use crate::units::UnitSystem;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiveSample {
     pub elapsed_sec: f64,
@@ -83,12 +85,15 @@ pub fn field_raw_value(sample: &DiveSample, field: Field) -> Option<f64> {
 /// Formats an already-resolved numeric `value` for `field` display. Split
 /// out from `value_for_field` so an interpolated (not-directly-logged)
 /// value can be formatted identically to a carried-forward one.
-pub fn format_field_value(field: Field, value: f64) -> Option<String> {
+pub fn format_field_value(field: Field, value: f64, units: UnitSystem) -> Option<String> {
     match field {
         Field::Time => None,
-        Field::Depth => Some(format!("Depth: {:.1} m", value)),
-        Field::Temp => Some(format!("Temp: {:.1} C", value)),
-        Field::Pressure => Some(format!("Pressure: {:.0} bar", value)),
+        Field::Depth => {
+            let (depth, unit) = units.depth(value);
+            Some(format!("Depth: {depth} {unit}"))
+        }
+        Field::Temp => Some(format!("Temp: {}", units.temperature(value))),
+        Field::Pressure => Some(format!("Pressure: {}", units.pressure(value))),
         Field::Hr => Some(format!("HR: {:.0} bpm", value)),
     }
 }
@@ -97,6 +102,6 @@ pub fn format_field_value(field: Field, value: f64) -> Option<String> {
 /// sample lacks that measurement, or for `Field::Time` (whose display line
 /// is built by the caller from the dive-elapsed-second, not from a
 /// per-sample value).
-pub fn value_for_field(sample: &DiveSample, field: Field) -> Option<String> {
-    field_raw_value(sample, field).and_then(|v| format_field_value(field, v))
+pub fn value_for_field(sample: &DiveSample, field: Field, units: UnitSystem) -> Option<String> {
+    field_raw_value(sample, field).and_then(|v| format_field_value(field, v, units))
 }

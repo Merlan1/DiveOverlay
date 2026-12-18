@@ -12,6 +12,7 @@ pub mod overlay;
 pub mod pipeline;
 pub mod subtitle;
 pub mod sync;
+pub mod units;
 pub mod yuv;
 
 use std::sync::OnceLock;

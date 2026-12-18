@@ -1,6 +1,7 @@
 use crate::error::CoreError;
 use crate::model::{DiveSample, Field};
 use crate::overlay::build_overlay_lines;
+use crate::units::UnitSystem;
 
 fn format_srt_timestamp(total_sec: f64) -> String {
     let millis_total = (total_sec.max(0.0) * 1000.0).round() as u64;
@@ -23,6 +24,7 @@ pub fn build_srt(
     dive_start_sec: f64,
     video_duration_sec: f64,
     interpolate: bool,
+    units: UnitSystem,
 ) -> String {
     let mut out = String::new();
     let total_seconds = video_duration_sec.max(0.0).ceil() as u64;
@@ -35,7 +37,7 @@ pub fn build_srt(
         }
 
         let dive_sec = dive_start_sec + start;
-        let lines = build_overlay_lines(fields, samples, times, dive_sec, interpolate);
+        let lines = build_overlay_lines(fields, samples, times, dive_sec, interpolate, units);
 
         out.push_str(&(sec + 1).to_string());
         out.push('\n');
@@ -154,7 +156,15 @@ mod tests {
         let samples = vec![sample(0.0, 1.0), sample(1.0, 2.0), sample(2.0, 3.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
 
-        let srt = build_srt(&[Field::Time, Field::Depth], &samples, &times, 0.0, 2.5, false);
+        let srt = build_srt(
+            &[Field::Time, Field::Depth],
+            &samples,
+            &times,
+            0.0,
+            2.5,
+            false,
+            UnitSystem::Metric,
+        );
 
         assert_eq!(srt.matches(" --> ").count(), 3);
         assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:01,000\n"));
@@ -169,7 +179,7 @@ mod tests {
 
         // The clip opens at dive second 10, so its single cue should already
         // show the sample instead of "No data".
-        let srt = build_srt(&[Field::Depth], &samples, &times, 10.0, 1.0, false);
+        let srt = build_srt(&[Field::Depth], &samples, &times, 10.0, 1.0, false, UnitSystem::Metric);
         assert!(srt.contains("Depth: 5.0 m"));
         assert!(!srt.contains("No data"));
     }
@@ -187,7 +197,7 @@ mod tests {
     fn round_trips_every_timestamp_a_built_track_contains() {
         let samples = vec![sample(0.0, 1.0), sample(1.0, 2.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
-        let srt = build_srt(&[Field::Depth], &samples, &times, 0.0, 2.0, false);
+        let srt = build_srt(&[Field::Depth], &samples, &times, 0.0, 2.0, false, UnitSystem::Metric);
 
         for line in srt.lines().filter(|l| l.contains(" --> ")) {
             let (start, end) = line.split_once(" --> ").unwrap();

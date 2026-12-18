@@ -7,8 +7,9 @@ use chrono::NaiveDateTime;
 use crate::error::CoreError;
 use crate::import::load_dives;
 use crate::model::{DiveSample, Field, ALLOWED_FIELD_NAMES};
+use crate::units::{fahrenheit_to_celsius, feet_to_meters, psi_to_bar, UnitSystem};
 
-const COLUMN_MAP_KEYS: [&str; 7] = ["time", "depth", "temp", "pressure", "hr", "date", "clock"];
+const COLUMN_MAP_KEYS: [&str; 8] = ["time", "depth", "temp", "pressure", "hr", "date", "clock", "units"];
 
 pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
@@ -333,6 +334,11 @@ pub fn parse_column_map(value: &str) -> Result<HashMap<String, String>, CoreErro
                 "Column name in --column-map must not be empty".to_string(),
             ));
         }
+        if key == "units" && UnitSystem::parse(col).is_none() {
+            return Err(CoreError::InvalidColumnMap(format!(
+                "Unknown units in --column-map: {col} (expected: metric or imperial)"
+            )));
+        }
         mapping.insert(key.to_string(), col.to_string());
     }
 
@@ -366,6 +372,25 @@ fn parse_elapsed_sec(value: &str, header: &str) -> Result<f64, CoreError> {
     } else {
         seconds
     })
+}
+
+/// How to turn a column's numbers into the metric ones a `DiveSample` holds.
+/// A unit in the header counts, then the `units` of the column map.
+fn to_metric(header: &str, imperial_units: &[&str], imperial: bool, convert: fn(f64) -> f64) -> fn(f64) -> f64 {
+    let header = header.to_lowercase();
+    let unit = header
+        .rsplit_once(['(', '['])
+        .map(|(_, unit)| unit.trim_matches([')', ']', ' ', '°']));
+    let is_imperial = match unit {
+        Some(unit) if imperial_units.contains(&unit) => true,
+        Some("m" | "meter" | "meters" | "c" | "celsius" | "bar") => false,
+        _ => imperial,
+    };
+    if is_imperial {
+        convert
+    } else {
+        |value| value
+    }
 }
 
 /// One dive of a log file, which may hold several.
@@ -453,6 +478,12 @@ pub fn load_dives_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>)
     let time_idx = time_idx.ok_or(CoreError::MissingTimeColumn)?;
     let depth_idx = depth_idx.ok_or(CoreError::MissingDepthColumn)?;
 
+    let imperial = column_map.get("units").and_then(|units| UnitSystem::parse(units)) == Some(UnitSystem::Imperial);
+    let header = |idx: Option<usize>| idx.map_or("", |i| headers[i].as_str());
+    let depth_to_m = to_metric(header(Some(depth_idx)), &["ft", "feet"], imperial, feet_to_meters);
+    let temp_to_c = to_metric(header(temp_idx), &["f", "fahrenheit"], imperial, fahrenheit_to_celsius);
+    let pressure_to_bar = to_metric(header(pressure_idx), &["psi"], imperial, psi_to_bar);
+
     let mut dives: Vec<DiveRows> = Vec::new();
     for result in reader.records() {
         let record = result?;
@@ -464,9 +495,13 @@ pub fn load_dives_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>)
         let elapsed_sec = parse_elapsed_sec(time_raw, &headers[time_idx])?;
         let sample = DiveSample {
             elapsed_sec,
-            depth_m: parse_optional_float(record.get(depth_idx)),
-            temp_c: temp_idx.and_then(|i| parse_optional_float(record.get(i))),
-            pressure_bar: pressure_idx.and_then(|i| parse_optional_float(record.get(i))),
+            depth_m: parse_optional_float(record.get(depth_idx)).map(depth_to_m),
+            temp_c: temp_idx
+                .and_then(|i| parse_optional_float(record.get(i)))
+                .map(temp_to_c),
+            pressure_bar: pressure_idx
+                .and_then(|i| parse_optional_float(record.get(i)))
+                .map(pressure_to_bar),
             heart_rate: hr_idx.and_then(|i| parse_optional_float(record.get(i))),
         };
 
@@ -767,5 +802,25 @@ mod tests {
         map.insert("depth".to_string(), "sample depth (m)".to_string());
         let samples = load_samples(&dive_csv_path(), &map).unwrap();
         assert!(!samples.is_empty());
+    }
+
+    #[test]
+    fn imperial_columns_are_converted() {
+        let first = |csv: &str, map: &str| {
+            let map = parse_column_map(map).unwrap();
+            let sample = load_samples_from_bytes(csv.as_bytes(), &map).unwrap().remove(0);
+            let tenth = |value: Option<f64>| (value.unwrap() * 10.0).round() / 10.0;
+            (tenth(sample.depth_m), tenth(sample.temp_c), tenth(sample.pressure_bar))
+        };
+        let values = "0:02,100,68,2900.8";
+        let with_units =
+            format!("sample time,sample depth (ft),sample temperature (°F),sample pressure (psi)\n{values}\n");
+        let without = format!("sample time,depth,temperature,pressure\n{values}\n");
+        let mixed = format!("sample time,depth [m],temperature,pressure (bar)\n{values}\n");
+        assert_eq!(first(&with_units, ""), (30.5, 20.0, 200.0));
+        assert_eq!(first(&without, "units=imperial"), (30.5, 20.0, 200.0));
+        assert_eq!(first(&without, ""), (100.0, 68.0, 2900.8));
+        assert_eq!(first(&mixed, "units=imperial"), (100.0, 20.0, 2900.8));
+        assert!(parse_column_map("units=nautical").is_err());
     }
 }

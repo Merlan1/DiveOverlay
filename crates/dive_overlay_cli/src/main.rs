@@ -16,9 +16,10 @@ use dive_overlay_core::csv_data::{
 };
 use dive_overlay_core::dives::{place_clips, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::ensure_ffmpeg_available;
-use dive_overlay_core::overlay::GraphStyle;
+use dive_overlay_core::overlay::{GraphStyle, Look};
 use dive_overlay_core::pipeline::{Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality};
 use dive_overlay_core::sync::{compute_auto_sync, derive_output_path, parse_clip_spec, AutoSyncParams};
+use dive_overlay_core::units::UnitSystem;
 use dive_overlay_core::{ClipJob, CoreError};
 
 /// Overlays dive telemetry from a CSV onto a video.
@@ -67,8 +68,14 @@ struct Args {
     fields: String,
 
     /// CSV column mapping: time=...,depth=...,temp=...,pressure=...,hr=...,date=...,clock=...
+    /// Add units=imperial if the values are in ft, F and psi but the headers
+    /// don't say so
     #[arg(long, default_value = "")]
     column_map: String,
+
+    /// Units to show values in: metric (m, C, bar) or imperial (ft, F, psi)
+    #[arg(long, default_value = "metric")]
+    units: String,
 
     /// Video codec: auto, avc1, H264, hevc/H265, mp4v, XVID, MJPG
     #[arg(long, default_value = "auto")]
@@ -486,6 +493,9 @@ fn main() -> Result<()> {
         )
     })?;
 
+    let units = UnitSystem::parse(&args.units)
+        .ok_or_else(|| anyhow!("Invalid --units value: {} (expected: metric, imperial)", args.units))?;
+
     let graph = match &args.graph_style {
         Some(name) => Some(
             GraphStyle::parse(name)
@@ -503,6 +513,7 @@ fn main() -> Result<()> {
         graph,
         mode,
         interpolate: args.interpolate,
+        look: Look { units },
         resolution,
     };
 

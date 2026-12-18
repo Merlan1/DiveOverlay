@@ -11,7 +11,7 @@ use image::RgbImage;
 use crate::error::CoreError;
 use crate::ffprobe::{probe_video, ColorTags};
 use crate::model::{ClipJob, DiveSample, Field, DEFAULT_FIELDS};
-use crate::overlay::{build_overlay_lines, draw_depth_graph_yuv, draw_overlay_yuv, GraphStyle, OverlayCache};
+use crate::overlay::{build_overlay_lines, draw_depth_graph_yuv, draw_overlay_yuv, GraphStyle, Look, OverlayCache};
 use crate::subtitle::build_srt;
 use crate::yuv::{ColorRange, Yuv420Frame};
 
@@ -542,6 +542,7 @@ pub struct ProcessingOptions {
     pub graph: Option<GraphStyle>,
     pub mode: OutputMode,
     pub interpolate: bool,
+    pub look: Look,
     /// Ignored in `OutputMode::Subtitles`, which re-muxes losslessly and so
     /// cannot resize without defeating its own purpose.
     pub resolution: OutputResolution,
@@ -558,6 +559,7 @@ impl Default for ProcessingOptions {
             graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
+            look: Look::default(),
             resolution: OutputResolution::Original,
         }
     }
@@ -934,10 +936,26 @@ pub fn process_clip(
         let video_sec = frame_idx as f64 / info.fps;
         let dive_sec = job.dive_start_sec + video_sec;
 
-        let lines = build_overlay_lines(&options.fields, samples, times, dive_sec, options.interpolate);
+        let lines = build_overlay_lines(
+            &options.fields,
+            samples,
+            times,
+            dive_sec,
+            options.interpolate,
+            options.look.units,
+        );
         draw_overlay_yuv(&mut img, &lines, &mut overlay_cache, range);
         if let Some(style) = options.graph {
-            draw_depth_graph_yuv(&mut img, samples, times, dive_sec, style, range, &mut overlay_cache);
+            draw_depth_graph_yuv(
+                &mut img,
+                samples,
+                times,
+                dive_sec,
+                style,
+                &options.look,
+                range,
+                &mut overlay_cache,
+            );
         }
 
         if let Some(stdin) = encoder.stdin.as_mut() {
@@ -1031,6 +1049,7 @@ pub fn process_clip_subtitles(
         job.dive_start_sec,
         video_duration_sec,
         options.interpolate,
+        options.look.units,
     );
 
     if let Some(parent) = job.output_path.parent() {

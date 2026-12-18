@@ -10,6 +10,7 @@ use imageproc::rect::Rect;
 use crate::csv_data::format_duration;
 use crate::lookup::choose_sample_index;
 use crate::model::{field_raw_value, format_field_value, value_for_field, DiveSample, Field};
+use crate::units::UnitSystem;
 use crate::yuv::{ColorRange, Yuv420Frame, NEUTRAL_CHROMA};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
@@ -36,6 +37,7 @@ pub fn build_overlay_lines(
     times: &[f64],
     dive_sec: f64,
     interpolate: bool,
+    units: UnitSystem,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if fields.contains(&Field::Time) {
@@ -48,9 +50,9 @@ pub fn build_overlay_lines(
                 continue;
             }
             let value = if interpolate {
-                interpolated_value(samples, times, dive_sec, idx, field)
+                interpolated_value(samples, times, dive_sec, idx, field, units)
             } else {
-                last_known_value(&samples[..=idx], field)
+                last_known_value(&samples[..=idx], field, units)
             };
             if let Some(value) = value {
                 lines.push(value);
@@ -66,11 +68,11 @@ pub fn build_overlay_lines(
 
 /// Fields like temperature aren't logged every sample, so walk backward from
 /// the current sample to the most recent one that actually has this field.
-fn last_known_value(samples_up_to_now: &[DiveSample], field: Field) -> Option<String> {
+fn last_known_value(samples_up_to_now: &[DiveSample], field: Field, units: UnitSystem) -> Option<String> {
     samples_up_to_now
         .iter()
         .rev()
-        .find_map(|sample| value_for_field(sample, field))
+        .find_map(|sample| value_for_field(sample, field, units))
 }
 
 /// Interpolates `field` at `dive_sec` between the nearest samples at-or-before
@@ -86,6 +88,7 @@ fn interpolated_value(
     dive_sec: f64,
     idx: usize,
     field: Field,
+    units: UnitSystem,
 ) -> Option<String> {
     let before_idx = (0..=idx)
         .rev()
@@ -105,7 +108,7 @@ fn interpolated_value(
         }
         _ => before.1,
     };
-    format_field_value(field, value)
+    format_field_value(field, value, units)
 }
 
 /// Cubic Hermite interpolation between `p0` and `p1` at time `t`, with
@@ -368,6 +371,12 @@ pub fn draw_overlay_yuv(frame: &mut Yuv420Frame, lines: &[String], cache: &mut O
     }
     let (_, tile) = cached.yuv.as_ref().expect("just populated");
     composite_tile_yuv(frame, tile, cached.x, cached.y);
+}
+
+/// How the overlay looks, whatever it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Look {
+    pub units: UnitSystem,
 }
 
 /// How much of the dive the depth graph shows, and how it marks "now".
@@ -740,6 +749,7 @@ fn plan_graph(
     times: &[f64],
     dive_sec: f64,
     style: GraphStyle,
+    look: &Look,
     frame_w: u32,
     frame_h: u32,
 ) -> Option<GraphPlan> {
@@ -816,6 +826,11 @@ fn plan_graph(
         points.push(point);
     }
 
+    let depth_label = |meters| {
+        let (depth, unit) = look.units.depth(meters);
+        format!("{depth}{unit}")
+    };
+
     let metrics = GraphMetrics::for_frame(frame_h);
     // Before and after the logged dive there is no position to show.
     let marker = match style {
@@ -839,8 +854,8 @@ fn plan_graph(
         marker,
         // min_depth (shallowest) plots at the top of the box, max_depth
         // (deepest) at the bottom.
-        min_label: format!("{min_depth:.1}m"),
-        max_label: format!("{max_depth:.1}m"),
+        min_label: depth_label(min_depth),
+        max_label: depth_label(max_depth),
     })
 }
 
@@ -921,16 +936,18 @@ fn render_graph_tile(plan: &GraphPlan) -> RgbaImage {
 /// 30 fps 29 frames out of 30 pay a plan comparison and a blend instead of a
 /// re-render and a YUV conversion -- the same bargain `cached_overlay_tile`
 /// makes for the info box, whose text turns over on the same cadence.
+#[allow(clippy::too_many_arguments)]
 fn cached_graph_tile<'a>(
     cache: &'a mut OverlayCache,
     samples: &[DiveSample],
     times: &[f64],
     dive_sec: f64,
     style: GraphStyle,
+    look: &Look,
     w: u32,
     h: u32,
 ) -> Option<&'a mut CachedGraph> {
-    let plan = plan_graph(samples, times, dive_sec, style, w, h)?;
+    let plan = plan_graph(samples, times, dive_sec, style, look, w, h)?;
 
     let needs_render = !matches!(&cache.graph, Some(cached) if cached.plan == plan);
     if needs_render {
@@ -947,27 +964,30 @@ pub fn draw_depth_graph(
     times: &[f64],
     dive_sec: f64,
     style: GraphStyle,
+    look: &Look,
     cache: &mut OverlayCache,
 ) {
     let (w, h) = img.dimensions();
-    if let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, style, w, h) {
+    if let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, style, look, w, h) {
         let (x, y) = (cached.plan.x, cached.plan.y);
         composite_tile(img, &cached.image, x, y);
     }
 }
 
 /// Draws the depth profile onto a planar YUV frame (the processing pipeline).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_depth_graph_yuv(
     frame: &mut Yuv420Frame,
     samples: &[DiveSample],
     times: &[f64],
     dive_sec: f64,
     style: GraphStyle,
+    look: &Look,
     range: ColorRange,
     cache: &mut OverlayCache,
 ) {
     let (w, h) = (frame.width(), frame.height());
-    let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, style, w, h) else {
+    let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, style, look, w, h) else {
         return;
     };
 
@@ -1111,6 +1131,7 @@ mod tests {
             &times,
             15.0,
             GraphStyle::SoFar,
+            &Look::default(),
             range,
             &mut OverlayCache::new(),
         );
@@ -1186,7 +1207,7 @@ mod tests {
 
     #[test]
     fn build_overlay_lines_falls_back_to_no_data() {
-        let lines = build_overlay_lines(&[Field::Depth], &[], &[], 5.0, false);
+        let lines = build_overlay_lines(&[Field::Depth], &[], &[], 5.0, false, UnitSystem::Metric);
         assert_eq!(lines, vec!["No data".to_string()]);
     }
 
@@ -1194,7 +1215,14 @@ mod tests {
     fn build_overlay_lines_includes_time_and_depth() {
         let samples = vec![sample(0.0, 1.5)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
-        let lines = build_overlay_lines(&[Field::Time, Field::Depth], &samples, &times, 10.0, false);
+        let lines = build_overlay_lines(
+            &[Field::Time, Field::Depth],
+            &samples,
+            &times,
+            10.0,
+            false,
+            UnitSystem::Metric,
+        );
         assert_eq!(lines[0], "Dive time: 00:10");
         assert_eq!(lines[1], "Depth: 1.5 m");
     }
@@ -1206,7 +1234,7 @@ mod tests {
         let samples = vec![with_temp, sample(10.0, 2.0), sample(20.0, 3.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
 
-        let lines = build_overlay_lines(&[Field::Temp], &samples, &times, 20.0, false);
+        let lines = build_overlay_lines(&[Field::Temp], &samples, &times, 20.0, false, UnitSystem::Metric);
         assert_eq!(lines, vec!["Temp: 18.0 C".to_string()]);
     }
 
@@ -1215,7 +1243,7 @@ mod tests {
         let samples = vec![sample(0.0, 1.0), sample(10.0, 2.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
 
-        let lines = build_overlay_lines(&[Field::Depth], &samples, &times, 5.0, true);
+        let lines = build_overlay_lines(&[Field::Depth], &samples, &times, 5.0, true, UnitSystem::Metric);
         assert_eq!(lines, vec!["Depth: 1.5 m".to_string()]);
     }
 
@@ -1228,7 +1256,7 @@ mod tests {
 
         // No later temperature reading to interpolate towards, so this
         // still carries the last known value forward instead of extrapolating.
-        let lines = build_overlay_lines(&[Field::Temp], &samples, &times, 20.0, true);
+        let lines = build_overlay_lines(&[Field::Temp], &samples, &times, 20.0, true, UnitSystem::Metric);
         assert_eq!(lines, vec!["Temp: 10.0 C".to_string()]);
     }
 
@@ -1262,7 +1290,7 @@ mod tests {
         let samples = vec![sample(0.0, 0.0), sample(10.0, 0.0), sample(20.0, 10.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
 
-        let lines = build_overlay_lines(&[Field::Depth], &samples, &times, 15.0, true);
+        let lines = build_overlay_lines(&[Field::Depth], &samples, &times, 15.0, true, UnitSystem::Metric);
         assert_eq!(lines, vec!["Depth: 4.4 m".to_string()]);
     }
 
@@ -1304,6 +1332,7 @@ mod tests {
             &times,
             10.0,
             GraphStyle::SoFar,
+            &Look::default(),
             &mut OverlayCache::new(),
         );
     }
@@ -1321,9 +1350,12 @@ mod tests {
         shallow.extend(tail.iter().cloned());
 
         let times: Vec<f64> = deep.iter().map(|s| s.elapsed_sec).collect();
-        let with_spike = render_graph_tile(&plan_graph(&deep, &times, 3600.0, GraphStyle::SoFar, 320, 240).unwrap());
-        let without_spike =
-            render_graph_tile(&plan_graph(&shallow, &times, 3600.0, GraphStyle::SoFar, 320, 240).unwrap());
+        let with_spike = render_graph_tile(
+            &plan_graph(&deep, &times, 3600.0, GraphStyle::SoFar, &Look::default(), 320, 240).unwrap(),
+        );
+        let without_spike = render_graph_tile(
+            &plan_graph(&shallow, &times, 3600.0, GraphStyle::SoFar, &Look::default(), 320, 240).unwrap(),
+        );
 
         assert_ne!(
             with_spike.as_raw(),
@@ -1345,7 +1377,15 @@ mod tests {
         let mut img = RgbImage::new(1920, 1080);
         let mut cache = OverlayCache::new();
 
-        draw_depth_graph(&mut img, &samples, &times, 2000.0, GraphStyle::SoFar, &mut cache);
+        draw_depth_graph(
+            &mut img,
+            &samples,
+            &times,
+            2000.0,
+            GraphStyle::SoFar,
+            &Look::default(),
+            &mut cache,
+        );
         let first = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
 
         // One frame later at 30 fps: still the same whole second, so the plan
@@ -1356,13 +1396,22 @@ mod tests {
             &times,
             2000.0 + 1.0 / 30.0,
             GraphStyle::SoFar,
+            &Look::default(),
             &mut cache,
         );
         let next_frame = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
         assert_eq!(first, next_frame, "an unchanged plot must reuse the cached tile");
 
         // Far enough along that new samples have entered the plot.
-        draw_depth_graph(&mut img, &samples, &times, 2300.0, GraphStyle::SoFar, &mut cache);
+        draw_depth_graph(
+            &mut img,
+            &samples,
+            &times,
+            2300.0,
+            GraphStyle::SoFar,
+            &Look::default(),
+            &mut cache,
+        );
         let later = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
         assert_ne!(first, later, "a changed plot must re-render");
     }
@@ -1377,7 +1426,16 @@ mod tests {
         let (_, mut yuv) = matching_frames(320, 240, 128, range);
         let mut cache = OverlayCache::new();
 
-        draw_depth_graph_yuv(&mut yuv, &samples, &times, 2000.0, GraphStyle::SoFar, range, &mut cache);
+        draw_depth_graph_yuv(
+            &mut yuv,
+            &samples,
+            &times,
+            2000.0,
+            GraphStyle::SoFar,
+            &Look::default(),
+            range,
+            &mut cache,
+        );
         let first = cache.graph.as_ref().unwrap().yuv.as_ref().unwrap().1.luma.as_ptr();
 
         draw_depth_graph_yuv(
@@ -1386,6 +1444,7 @@ mod tests {
             &times,
             2000.0 + 1.0 / 30.0,
             GraphStyle::SoFar,
+            &Look::default(),
             range,
             &mut cache,
         );
@@ -1399,6 +1458,7 @@ mod tests {
             &times,
             2000.0,
             GraphStyle::SoFar,
+            &Look::default(),
             ColorRange::Limited,
             &mut cache,
         );
@@ -1490,7 +1550,7 @@ mod tests {
     #[test]
     fn whole_dive_styles_only_move_the_marker() {
         let (samples, times) = v_shaped_dive();
-        let plan = |style, sec| plan_graph(&samples, &times, sec, style, 1000, 1000).unwrap();
+        let plan = |style, sec| plan_graph(&samples, &times, sec, style, &Look::default(), 1000, 1000).unwrap();
         // The box is 320x180; halfway through, the dive is at its deepest.
         let expected = [
             (GraphStyle::Dot, 1000.0, Some(GraphMarker::Dot(160, 174))),
@@ -1521,15 +1581,29 @@ mod tests {
         let (samples, times) = v_shaped_dive();
         for (w, h) in [(160, 120), (1280, 720), (1080, 1920), (3840, 2160), (5312, 2988)] {
             for style in [GraphStyle::Dot, GraphStyle::Playhead] {
-                let blank = render_graph_tile(&plan_graph(&samples, &times, -5.0, style, w, h).unwrap());
+                let blank =
+                    render_graph_tile(&plan_graph(&samples, &times, -5.0, style, &Look::default(), w, h).unwrap());
                 for sec in [0.0, 700.0, 1000.0, 2000.0] {
-                    let tile = render_graph_tile(&plan_graph(&samples, &times, sec, style, w, h).unwrap());
+                    let tile =
+                        render_graph_tile(&plan_graph(&samples, &times, sec, style, &Look::default(), w, h).unwrap());
                     let white = |tile: &RgbaImage| tile.pixels().filter(|p| p.0 == [255; 4]).count();
                     assert!(white(&tile) > white(&blank), "{style:?} at {sec} on {w}x{h}");
                     assert!(tile.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]));
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_graph_uses_the_units_of_the_info_box() {
+        let (samples, times) = v_shaped_dive();
+        let look = Look {
+            units: UnitSystem::Imperial,
+        };
+        let plan = plan_graph(&samples, &times, 0.0, GraphStyle::Dot, &look, 1000, 1000).unwrap();
+        assert_eq!((plan.min_label.as_str(), plan.max_label.as_str()), ("0ft", "66ft"));
+        let lines = build_overlay_lines(&[Field::Depth], &samples, &times, 1000.0, false, look.units);
+        assert_eq!(lines, ["Depth: 66 ft"]);
     }
 
     #[test]

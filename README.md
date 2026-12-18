@@ -45,7 +45,7 @@ Depth, temperature, tank pressure and heart rate are read if the file has them. 
 
 ### CSV format
 
-Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Columns may be separated by commas, semicolons or tabs, and decimals may use a point or a comma. Elapsed time is `mm:ss` or `hh:mm:ss`; a plain number counts as minutes if the header contains `(min)`, otherwise as seconds. A file may hold several dives. Use `--column-map` to override auto-detection.
+Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Columns may be separated by commas, semicolons or tabs, and decimals may use a point or a comma. Columns marked `(ft)`, `(F)` or `(psi)` are converted; if your headers don't name the unit, add `units=imperial` to `--column-map`. Elapsed time is `mm:ss` or `hh:mm:ss`; a plain number counts as minutes if the header contains `(min)`, otherwise as seconds. A file may hold several dives. Use `--column-map` to override auto-detection.
 
 ## Usage
 
@@ -173,7 +173,8 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--dry-run` | Only show what would be done |
 | `--output out.mp4` | Custom output filename |
 | `--fields time,depth,temp,pressure,hr` | Which values are displayed |
-| `--column-map time=TIME,depth=Depth` | Manual CSV column mapping (keys: `time`, `depth`, `temp`, `pressure`, `hr`, plus `date`/`clock` for the wall-clock columns) |
+| `--column-map time=TIME,depth=Depth` | Manual CSV column mapping (keys: `time`, `depth`, `temp`, `pressure`, `hr`, plus `date`/`clock` for the wall-clock columns). `units=imperial` says the CSV's numbers are in ft, F and psi |
+| `--units metric\|imperial` | Units shown in the info box, the subtitles and the depth graph, default `metric` |
 | `--clip "video\|video_sync\|csv_sync[\|out]"` | Repeatable, for multi-clip jobs |
 | `--merge-output dive_full.mp4` | Combine every clip into this one dive video, see above |
 | `--codec auto\|avc1\|H264\|hevc\|H265\|mp4v\|XVID\|MJPG` | Video codec (overlay mode only); `auto`/`H264`/`avc1` → `libx264`, `hevc`/`H265` → `libx265` |
