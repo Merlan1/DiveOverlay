@@ -165,6 +165,7 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--preset ultrafast…placebo` | H264/H265 encoder preset (speed vs. compression), default `veryfast` |
 | `--hw-accel` | Hardware encoding (Intel Quick Sync, NVIDIA NVENC, or AMD AMF) for H264/H265, falling back to software automatically; the actual encoder used is printed/shown |
 | `--show-graph` | Small depth-profile graph (overlay mode only) |
+| `--graph-style so-far\|dot\|playhead` | `so-far` (default) draws the profile up to the current moment; `dot` and `playhead` show the whole dive from the start and mark the current position with a dot or a vertical line. Implies `--show-graph` |
 | `--interpolate` | Smoothly interpolates field values between samples (cubic spline) instead of carrying the last known reading forward |
 | `--mode overlay\|subtitles` | See [Output modes](#output-modes) above |
 | `--auto-sync`, `--base-clip` | Automatic sync, see above |

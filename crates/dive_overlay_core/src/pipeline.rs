@@ -11,7 +11,7 @@ use image::RgbImage;
 use crate::error::CoreError;
 use crate::ffprobe::probe_video;
 use crate::model::{ClipJob, DiveSample, Field};
-use crate::overlay::{build_overlay_lines, draw_depth_graph_yuv, draw_overlay_yuv, OverlayCache};
+use crate::overlay::{build_overlay_lines, draw_depth_graph_yuv, draw_overlay_yuv, GraphStyle, OverlayCache};
 use crate::subtitle::build_srt;
 use crate::yuv::{ColorRange, Yuv420Frame};
 
@@ -471,7 +471,8 @@ pub struct ProcessingOptions {
     pub codec: Codec,
     pub preset: Preset,
     pub hw_accel: bool,
-    pub show_graph: bool,
+    /// The depth graph, or `None` to leave it out.
+    pub graph: Option<GraphStyle>,
     pub mode: OutputMode,
     pub interpolate: bool,
     /// Ignored in `OutputMode::Subtitles`, which re-muxes losslessly and so
@@ -827,8 +828,8 @@ pub fn process_clip(
 
         let lines = build_overlay_lines(&options.fields, samples, times, dive_sec, options.interpolate);
         draw_overlay_yuv(&mut img, &lines, &mut overlay_cache, range);
-        if options.show_graph {
-            draw_depth_graph_yuv(&mut img, samples, times, dive_sec, range, &mut overlay_cache);
+        if let Some(style) = options.graph {
+            draw_depth_graph_yuv(&mut img, samples, times, dive_sec, style, range, &mut overlay_cache);
         }
 
         if let Some(stdin) = encoder.stdin.as_mut() {
@@ -1078,7 +1079,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1117,7 +1118,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1170,7 +1171,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1226,7 +1227,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1344,7 +1345,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::UltraFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Hd720p,
@@ -1382,7 +1383,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::UltraFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1570,7 +1571,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: true,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1643,7 +1644,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: false,
-            show_graph: true,
+            graph: Some(GraphStyle::SoFar),
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1716,7 +1717,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1762,7 +1763,7 @@ mod tests {
             codec: Codec::H265,
             preset: Preset::UltraFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,
@@ -1812,7 +1813,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Subtitles,
             interpolate: false,
             resolution: OutputResolution::Original,

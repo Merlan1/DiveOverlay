@@ -582,7 +582,7 @@ mod tests {
             codec: crate::pipeline::Codec::Auto,
             preset: crate::pipeline::Preset::default(),
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             mode: OutputMode::Overlay,
             interpolate: false,
             resolution: OutputResolution::Original,

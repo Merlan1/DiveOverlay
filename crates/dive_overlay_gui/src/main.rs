@@ -14,7 +14,9 @@ use dive_overlay_core::csv_data::{
 };
 use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::probe_video;
-use dive_overlay_core::overlay::{build_overlay_lines, draw_depth_graph, draw_overlay, OverlayCache};
+use dive_overlay_core::overlay::{
+    build_overlay_lines, draw_depth_graph, draw_overlay, GraphStyle, OverlayCache, GRAPH_STYLES,
+};
 use dive_overlay_core::pipeline::{
     extract_frame_at, Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, OUTPUT_RESOLUTIONS,
 };
@@ -183,6 +185,7 @@ struct App {
     column_map: String,
     resolution: OutputResolution,
     show_graph: bool,
+    graph_style: GraphStyle,
     interpolate: bool,
     mode: OutputMode,
     merge_enabled: bool,
@@ -216,6 +219,7 @@ impl Default for App {
             column_map: String::new(),
             resolution: OutputResolution::Original,
             show_graph: false,
+            graph_style: GraphStyle::default(),
             interpolate: false,
             mode: OutputMode::Overlay,
             merge_enabled: false,
@@ -384,6 +388,15 @@ impl App {
 
             ui.add_enabled_ui(self.mode == OutputMode::Overlay, |ui| {
                 ui.checkbox(&mut self.show_graph, "Show depth profile");
+            });
+            ui.add_enabled_ui(self.mode == OutputMode::Overlay && self.show_graph, |ui| {
+                egui::ComboBox::from_id_salt("graph_style_combo")
+                    .selected_text(self.graph_style.label())
+                    .show_ui(ui, |ui| {
+                        for style in GRAPH_STYLES {
+                            ui.selectable_value(&mut self.graph_style, style, style.label());
+                        }
+                    });
             });
         });
         let subtitle_mode = self.mode == OutputMode::Subtitles;
@@ -1226,7 +1239,14 @@ impl App {
         let lines = build_overlay_lines(&fields, samples, times, dive_sec, self.interpolate);
         draw_overlay(&mut frame, &lines, &mut OverlayCache::new());
         if self.show_graph {
-            draw_depth_graph(&mut frame, samples, times, dive_sec, &mut OverlayCache::new());
+            draw_depth_graph(
+                &mut frame,
+                samples,
+                times,
+                dive_sec,
+                self.graph_style,
+                &mut OverlayCache::new(),
+            );
         }
 
         let (w, h) = frame.dimensions();
@@ -1372,7 +1392,7 @@ impl App {
                 codec,
                 preset,
                 hw_accel: self.hw_accel,
-                show_graph: self.show_graph,
+                graph: self.show_graph.then_some(self.graph_style),
                 resolution: self.resolution,
                 mode: self.mode,
                 interpolate: self.interpolate,
@@ -1491,7 +1511,7 @@ mod tests {
             codec: Codec::Auto,
             preset: Preset::VeryFast,
             hw_accel: false,
-            show_graph: false,
+            graph: None,
             resolution: OutputResolution::Original,
             mode: OutputMode::Overlay,
             interpolate: false,

@@ -2,7 +2,9 @@ use std::sync::OnceLock;
 
 use ab_glyph::{FontRef, PxScale};
 use image::{Rgb, RgbImage, Rgba, RgbaImage};
-use imageproc::drawing::{draw_hollow_rect_mut, draw_line_segment_mut, draw_text_mut, text_size};
+use imageproc::drawing::{
+    draw_filled_circle_mut, draw_filled_rect_mut, draw_hollow_rect_mut, draw_line_segment_mut, draw_text_mut, text_size,
+};
 use imageproc::rect::Rect;
 
 use crate::csv_data::format_duration;
@@ -368,6 +370,47 @@ pub fn draw_overlay_yuv(frame: &mut Yuv420Frame, lines: &[String], cache: &mut O
     composite_tile_yuv(frame, tile, cached.x, cached.y);
 }
 
+/// How much of the dive the depth graph shows, and how it marks "now".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphStyle {
+    /// The profile up to the current moment, growing as the dive goes on.
+    #[default]
+    SoFar,
+    /// The whole dive's profile, with a dot on the curve.
+    Dot,
+    /// The whole dive's profile, with a vertical line through it.
+    Playhead,
+}
+
+/// Every style, in menu order.
+pub const GRAPH_STYLES: [GraphStyle; 3] = [GraphStyle::SoFar, GraphStyle::Dot, GraphStyle::Playhead];
+
+impl GraphStyle {
+    /// Returns `None` for unrecognized names so callers can report a typo.
+    pub fn parse(s: &str) -> Option<GraphStyle> {
+        GRAPH_STYLES
+            .into_iter()
+            .find(|style| style.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// The name `parse` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GraphStyle::SoFar => "so-far",
+            GraphStyle::Dot => "dot",
+            GraphStyle::Playhead => "playhead",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphStyle::SoFar => "Dive so far",
+            GraphStyle::Dot => "Whole dive, dot",
+            GraphStyle::Playhead => "Whole dive, playhead",
+        }
+    }
+}
+
 /// Frame-relative sizing for the depth graph, on the same factor as
 /// `OverlayMetrics` -- its axis labels were a hard-coded 14px and its strokes
 /// a single pixel, which is invisible on a 5K frame.
@@ -376,6 +419,7 @@ struct GraphMetrics {
     font: PxScale,
     inset: i32,
     stroke: i32,
+    dot_radius: i32,
 }
 
 impl GraphMetrics {
@@ -385,6 +429,7 @@ impl GraphMetrics {
             font: PxScale::from((14.0 * scale).max(11.0)),
             inset: (4.0 * scale).max(2.0).round() as i32,
             stroke: (scale.round() as i32).max(1),
+            dot_radius: (5.0 * scale).max(3.0).round() as i32,
         }
     }
 }
@@ -636,17 +681,46 @@ struct GraphPlan {
     /// time is what makes the key exact: two frames with the same plan
     /// rasterize identically because they rasterize from the same numbers.
     points: Vec<(i32, i32)>,
+    marker: Option<GraphMarker>,
     min_label: String,
     max_label: String,
+}
+
+/// Where "now" is in a whole-dive graph, in tile-local pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GraphMarker {
+    Dot(i32, i32),
+    Playhead(i32),
+}
+
+/// The depth at `sec` on the straight line between the logged depths around
+/// it, which is how the curve is drawn. `None` outside of them.
+fn depth_on_curve(samples: &[DiveSample], times: &[f64], sec: f64) -> Option<f64> {
+    let split = times.partition_point(|&t| t <= sec);
+    let logged = |s: &DiveSample| Some((s.elapsed_sec, s.depth_m?));
+    let (t0, d0) = samples[..split].iter().rev().find_map(logged)?;
+    if t0 == sec {
+        return Some(d0);
+    }
+    let (t1, d1) = samples[split..].iter().find_map(logged)?;
+    Some(d0 + (d1 - d0) * (sec - t0) / (t1 - t0))
 }
 
 /// Works out what the depth-profile graph should look like, or `None` when
 /// there is nothing to plot.
 ///
-/// The plot covers the whole dive so far -- elapsed zero to `dive_sec` -- not
+/// With `GraphStyle::SoFar` the plot covers the dive up to `dive_sec` -- not
 /// a trailing window, so the descent stays on screen for the entire dive and
-/// the shape the viewer sees is the shape of the dive.
-fn plan_graph(samples: &[DiveSample], times: &[f64], dive_sec: f64, frame_w: u32, frame_h: u32) -> Option<GraphPlan> {
+/// the shape the viewer sees is the shape of the dive. The other styles plot
+/// all of it, so that only the marker moves.
+fn plan_graph(
+    samples: &[DiveSample],
+    times: &[f64],
+    dive_sec: f64,
+    style: GraphStyle,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<GraphPlan> {
     if samples.is_empty() {
         return None;
     }
@@ -659,7 +733,7 @@ fn plan_graph(samples: &[DiveSample], times: &[f64], dive_sec: f64, frame_w: u32
     let x = align_to_chroma_grid((frame_w as f64 * 0.04) as i32);
     let y = align_to_chroma_grid((frame_h as f64 * 0.72) as i32);
 
-    // The plot always spans the whole dive so far: it starts at elapsed zero
+    // A plot of the dive so far starts at elapsed zero
     // and its right edge is "now". The box is a fixed fraction of the frame,
     // so the seconds-per-pixel resolution drops as the dive gets longer --
     // that is the intent, a profile that grows rather than a window that
@@ -672,7 +746,12 @@ fn plan_graph(samples: &[DiveSample], times: &[f64], dive_sec: f64, frame_w: u32
     // creeps every frame and, across hundreds of points, a few always cross a
     // rounding boundary -- enough to miss the cache on nearly every frame
     // while changing nothing anyone can see.
-    let end_sec = dive_sec.floor().max(1.0);
+    let now_sec = dive_sec.floor();
+    let end_sec = match style {
+        GraphStyle::SoFar => now_sec,
+        GraphStyle::Dot | GraphStyle::Playhead => times.last().copied().unwrap_or(0.0),
+    }
+    .max(1.0);
 
     let end_idx = times.partition_point(|&t| t <= end_sec);
     let window = &samples[..end_idx];
@@ -691,6 +770,11 @@ fn plan_graph(samples: &[DiveSample], times: &[f64], dive_sec: f64, frame_w: u32
         max_depth = min_depth + 1.0;
     }
 
+    // Tile-local coordinates: the frame offset is applied by the composite.
+    let to_x = |t: f64| (t / end_sec * (graph_w as f64 - 2.0) + 1.0).round() as i32;
+    let to_y =
+        |depth: f64| ((depth - min_depth) / (max_depth - min_depth) * (graph_h as f64 - 2.0) + 1.0).round() as i32;
+
     let mut points: Vec<(i32, i32)> = Vec::new();
     for sample in window {
         let Some(depth) = sample.depth_m else { continue };
@@ -698,12 +782,7 @@ fn plan_graph(samples: &[DiveSample], times: &[f64], dive_sec: f64, frame_w: u32
         if t < 0.0 || t > end_sec {
             continue;
         }
-        let tx = t / end_sec;
-        let ty = (depth - min_depth) / (max_depth - min_depth);
-        // Tile-local coordinates: the frame offset is applied by the composite.
-        let px = tx * (graph_w as f64 - 2.0) + 1.0;
-        let py = ty * (graph_h as f64 - 2.0) + 1.0;
-        let point = (px.round() as i32, py.round() as i32);
+        let point = (to_x(t), to_y(depth));
         // A whole-dive plot puts thousands of samples into a box a few hundred
         // pixels wide, so long runs of samples land on one pixel. Dropping the
         // repeats bounds the segment count by the box size instead of the dive
@@ -715,13 +794,27 @@ fn plan_graph(samples: &[DiveSample], times: &[f64], dive_sec: f64, frame_w: u32
         points.push(point);
     }
 
+    let metrics = GraphMetrics::for_frame(frame_h);
+    // Before and after the logged dive there is no position to show.
+    let marker = match style {
+        _ if !(0.0..=end_sec).contains(&now_sec) => None,
+        GraphStyle::SoFar => None,
+        GraphStyle::Dot => depth_on_curve(samples, times, now_sec).map(|depth| {
+            // Kept fully inside the box, where the surface would cut it in half.
+            let inside = |v: i32, size: u32| v.min(size as i32 - 1 - metrics.dot_radius).max(metrics.dot_radius);
+            GraphMarker::Dot(inside(to_x(now_sec), graph_w), inside(to_y(depth), graph_h))
+        }),
+        GraphStyle::Playhead => Some(GraphMarker::Playhead(to_x(now_sec))),
+    };
+
     Some(GraphPlan {
         width: graph_w,
         height: graph_h,
         x,
         y,
-        metrics: GraphMetrics::for_frame(frame_h),
+        metrics,
         points,
+        marker,
         // min_depth (shallowest) plots at the top of the box, max_depth
         // (deepest) at the bottom.
         min_label: format!("{min_depth:.1}m"),
@@ -753,6 +846,15 @@ fn render_graph_tile(plan: &GraphPlan) -> RgbaImage {
         plan.metrics.stroke,
     );
 
+    const MARKER: Rgba<u8> = Rgba([255, 255, 255, 255]);
+    if let Some(GraphMarker::Playhead(x)) = plan.marker {
+        // Twice the curve's width, and under it, so the crossing stays visible.
+        let width = plan.metrics.stroke * 2;
+        let left = (x - width / 2).clamp(0, (plan.width as i32 - width).max(0));
+        let rect = Rect::at(left, 0).of_size(width as u32, plan.height);
+        draw_filled_rect_mut(&mut tile, rect, MARKER);
+    }
+
     for pair in plan.points.windows(2) {
         draw_thick_line(
             &mut tile,
@@ -761,6 +863,13 @@ fn render_graph_tile(plan: &GraphPlan) -> RgbaImage {
             Rgba([DEPTH_CURVE_GREY, DEPTH_CURVE_GREY, DEPTH_CURVE_GREY, 255]),
             plan.metrics.stroke,
         );
+    }
+
+    if let Some(GraphMarker::Dot(x, y)) = plan.marker {
+        // The dark rim sets it off from the curve it sits on.
+        let radius = plan.metrics.dot_radius;
+        draw_filled_circle_mut(&mut tile, (x, y), radius, Rgba([10, 10, 10, 255]));
+        draw_filled_circle_mut(&mut tile, (x, y), radius - plan.metrics.stroke, MARKER);
     }
 
     let axis_scale = plan.metrics.font;
@@ -800,10 +909,11 @@ fn cached_graph_tile<'a>(
     samples: &[DiveSample],
     times: &[f64],
     dive_sec: f64,
+    style: GraphStyle,
     w: u32,
     h: u32,
 ) -> Option<&'a mut CachedGraph> {
-    let plan = plan_graph(samples, times, dive_sec, w, h)?;
+    let plan = plan_graph(samples, times, dive_sec, style, w, h)?;
 
     let needs_render = !matches!(&cache.graph, Some(cached) if cached.plan == plan);
     if needs_render {
@@ -819,10 +929,11 @@ pub fn draw_depth_graph(
     samples: &[DiveSample],
     times: &[f64],
     dive_sec: f64,
+    style: GraphStyle,
     cache: &mut OverlayCache,
 ) {
     let (w, h) = img.dimensions();
-    if let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, w, h) {
+    if let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, style, w, h) {
         let (x, y) = (cached.plan.x, cached.plan.y);
         composite_tile(img, &cached.image, x, y);
     }
@@ -834,11 +945,12 @@ pub fn draw_depth_graph_yuv(
     samples: &[DiveSample],
     times: &[f64],
     dive_sec: f64,
+    style: GraphStyle,
     range: ColorRange,
     cache: &mut OverlayCache,
 ) {
     let (w, h) = (frame.width(), frame.height());
-    let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, w, h) else {
+    let Some(cached) = cached_graph_tile(cache, samples, times, dive_sec, style, w, h) else {
         return;
     };
 
@@ -976,7 +1088,15 @@ mod tests {
         let samples = vec![sample(0.0, 1.0), sample(10.0, 5.0), sample(20.0, 3.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
 
-        draw_depth_graph_yuv(&mut yuv, &samples, &times, 15.0, range, &mut OverlayCache::new());
+        draw_depth_graph_yuv(
+            &mut yuv,
+            &samples,
+            &times,
+            15.0,
+            GraphStyle::SoFar,
+            range,
+            &mut OverlayCache::new(),
+        );
 
         let (cw, ch) = yuv.chroma_dimensions();
         let raw = yuv.as_raw();
@@ -1145,7 +1265,14 @@ mod tests {
         let mut img = RgbImage::new(320, 240);
         let samples = vec![sample(0.0, 1.0), sample(5.0, 3.0), sample(10.0, 2.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
-        draw_depth_graph(&mut img, &samples, &times, 10.0, &mut OverlayCache::new());
+        draw_depth_graph(
+            &mut img,
+            &samples,
+            &times,
+            10.0,
+            GraphStyle::SoFar,
+            &mut OverlayCache::new(),
+        );
     }
 
     /// The plot spans the whole dive so far, so a sample from the first
@@ -1161,8 +1288,9 @@ mod tests {
         shallow.extend(tail.iter().cloned());
 
         let times: Vec<f64> = deep.iter().map(|s| s.elapsed_sec).collect();
-        let with_spike = render_graph_tile(&plan_graph(&deep, &times, 3600.0, 320, 240).unwrap());
-        let without_spike = render_graph_tile(&plan_graph(&shallow, &times, 3600.0, 320, 240).unwrap());
+        let with_spike = render_graph_tile(&plan_graph(&deep, &times, 3600.0, GraphStyle::SoFar, 320, 240).unwrap());
+        let without_spike =
+            render_graph_tile(&plan_graph(&shallow, &times, 3600.0, GraphStyle::SoFar, 320, 240).unwrap());
 
         assert_ne!(
             with_spike.as_raw(),
@@ -1184,17 +1312,24 @@ mod tests {
         let mut img = RgbImage::new(1920, 1080);
         let mut cache = OverlayCache::new();
 
-        draw_depth_graph(&mut img, &samples, &times, 2000.0, &mut cache);
+        draw_depth_graph(&mut img, &samples, &times, 2000.0, GraphStyle::SoFar, &mut cache);
         let first = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
 
         // One frame later at 30 fps: still the same whole second, so the plan
         // is identical and nothing may be re-rendered.
-        draw_depth_graph(&mut img, &samples, &times, 2000.0 + 1.0 / 30.0, &mut cache);
+        draw_depth_graph(
+            &mut img,
+            &samples,
+            &times,
+            2000.0 + 1.0 / 30.0,
+            GraphStyle::SoFar,
+            &mut cache,
+        );
         let next_frame = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
         assert_eq!(first, next_frame, "an unchanged plot must reuse the cached tile");
 
         // Far enough along that new samples have entered the plot.
-        draw_depth_graph(&mut img, &samples, &times, 2300.0, &mut cache);
+        draw_depth_graph(&mut img, &samples, &times, 2300.0, GraphStyle::SoFar, &mut cache);
         let later = cache.graph.as_ref().unwrap().image.as_raw().as_ptr();
         assert_ne!(first, later, "a changed plot must re-render");
     }
@@ -1209,15 +1344,31 @@ mod tests {
         let (_, mut yuv) = matching_frames(320, 240, 128, range);
         let mut cache = OverlayCache::new();
 
-        draw_depth_graph_yuv(&mut yuv, &samples, &times, 2000.0, range, &mut cache);
+        draw_depth_graph_yuv(&mut yuv, &samples, &times, 2000.0, GraphStyle::SoFar, range, &mut cache);
         let first = cache.graph.as_ref().unwrap().yuv.as_ref().unwrap().1.luma.as_ptr();
 
-        draw_depth_graph_yuv(&mut yuv, &samples, &times, 2000.0 + 1.0 / 30.0, range, &mut cache);
+        draw_depth_graph_yuv(
+            &mut yuv,
+            &samples,
+            &times,
+            2000.0 + 1.0 / 30.0,
+            GraphStyle::SoFar,
+            range,
+            &mut cache,
+        );
         let again = cache.graph.as_ref().unwrap().yuv.as_ref().unwrap().1.luma.as_ptr();
         assert_eq!(first, again, "an unchanged tile must not be reconverted");
 
         // A different colour range must not reuse the old conversion.
-        draw_depth_graph_yuv(&mut yuv, &samples, &times, 2000.0, ColorRange::Limited, &mut cache);
+        draw_depth_graph_yuv(
+            &mut yuv,
+            &samples,
+            &times,
+            2000.0,
+            GraphStyle::SoFar,
+            ColorRange::Limited,
+            &mut cache,
+        );
         let converted = cache.graph.as_ref().unwrap().yuv.as_ref().unwrap();
         assert_eq!(converted.0, ColorRange::Limited);
     }
@@ -1292,5 +1443,77 @@ mod tests {
             large_tile.0 > small_tile.0 && large_tile.1 > small_tile.1,
             "tile was not re-rendered for the larger frame: {small_tile:?} -> {large_tile:?}"
         );
+    }
+
+    /// Surface to 20 m in 1000 s, back up by 2000 s.
+    fn v_shaped_dive() -> (Vec<DiveSample>, Vec<f64>) {
+        let samples: Vec<DiveSample> = (0..=200)
+            .map(|i| sample(i as f64 * 10.0, 20.0 - (i as f64 - 100.0).abs() / 5.0))
+            .collect();
+        let times = samples.iter().map(|s| s.elapsed_sec).collect();
+        (samples, times)
+    }
+
+    #[test]
+    fn whole_dive_styles_only_move_the_marker() {
+        let (samples, times) = v_shaped_dive();
+        let plan = |style, sec| plan_graph(&samples, &times, sec, style, 1000, 1000).unwrap();
+        // The box is 320x180; halfway through, the dive is at its deepest.
+        let expected = [
+            (GraphStyle::Dot, 1000.0, Some(GraphMarker::Dot(160, 174))),
+            // 5 m, halfway between two samples.
+            (GraphStyle::Dot, 255.0, Some(GraphMarker::Dot(42, 46))),
+            (GraphStyle::Playhead, 1000.0, Some(GraphMarker::Playhead(160))),
+            (GraphStyle::Playhead, 2000.9, Some(GraphMarker::Playhead(319))),
+            // Not diving yet, and not anymore.
+            (GraphStyle::Dot, -0.1, None),
+            (GraphStyle::Playhead, -0.1, None),
+            (GraphStyle::Dot, 2001.0, None),
+            (GraphStyle::Playhead, 2001.0, None),
+        ];
+        let reference = plan(GraphStyle::Dot, 0.0);
+        for (style, sec, marker) in expected {
+            let plan = plan(style, sec);
+            assert_eq!(plan.marker, marker, "{style:?} at {sec}");
+            assert!(plan.points == reference.points && plan.max_label == "20.0m");
+        }
+        let so_far = plan(GraphStyle::SoFar, 500.0);
+        assert_eq!((so_far.marker, so_far.max_label.as_str()), (None, "10.0m"));
+    }
+
+    /// At the surface, at both ends of the dive and at every frame size, the
+    /// marker has to be drawn and stay neutral grey.
+    #[test]
+    fn markers_show_up_at_every_size() {
+        let (samples, times) = v_shaped_dive();
+        for (w, h) in [(160, 120), (1280, 720), (1080, 1920), (3840, 2160), (5312, 2988)] {
+            for style in [GraphStyle::Dot, GraphStyle::Playhead] {
+                let blank = render_graph_tile(&plan_graph(&samples, &times, -5.0, style, w, h).unwrap());
+                for sec in [0.0, 700.0, 1000.0, 2000.0] {
+                    let tile = render_graph_tile(&plan_graph(&samples, &times, sec, style, w, h).unwrap());
+                    let white = |tile: &RgbaImage| tile.pixels().filter(|p| p.0 == [255; 4]).count();
+                    assert!(white(&tile) > white(&blank), "{style:?} at {sec} on {w}x{h}");
+                    assert!(tile.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_marker_skips_samples_without_a_depth() {
+        let mut gap = sample(10.0, 0.0);
+        gap.depth_m = None;
+        let samples = [sample(0.0, 2.0), gap, sample(20.0, 6.0)];
+        assert_eq!(depth_on_curve(&samples, &[0.0, 10.0, 20.0], 15.0), Some(5.0));
+        assert_eq!(depth_on_curve(&samples, &[0.0, 10.0, 20.0], 20.0), Some(6.0));
+        assert_eq!(depth_on_curve(&samples[1..], &[10.0, 20.0], 15.0), None);
+    }
+
+    #[test]
+    fn graph_style_names_round_trip() {
+        for style in GRAPH_STYLES {
+            assert_eq!(GraphStyle::parse(style.as_str()), Some(style));
+        }
+        assert_eq!(GraphStyle::parse("line"), None);
     }
 }

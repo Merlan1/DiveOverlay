@@ -15,6 +15,7 @@ use dive_overlay_core::csv_data::{
 };
 use dive_overlay_core::dives::{place_clips, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::ensure_ffmpeg_available;
+use dive_overlay_core::overlay::GraphStyle;
 use dive_overlay_core::pipeline::{Codec, OutputMode, OutputResolution, Preset, ProcessingOptions};
 use dive_overlay_core::sync::{compute_auto_sync, derive_output_path, parse_clip_spec, AutoSyncParams};
 use dive_overlay_core::{ClipJob, CoreError};
@@ -88,6 +89,12 @@ struct Args {
     /// Shows a small depth profile (graph)
     #[arg(long)]
     show_graph: bool,
+
+    /// What the depth profile shows: so-far (up to the current moment), dot
+    /// or playhead (the whole dive, with a dot or a vertical line at the
+    /// current position). Implies --show-graph [default: so-far]
+    #[arg(long)]
+    graph_style: Option<String>,
 
     /// Smoothly interpolates field values between samples (cubic spline)
     /// instead of carrying the last known reading forward
@@ -429,12 +436,20 @@ fn main() -> Result<()> {
         )
     })?;
 
+    let graph = match &args.graph_style {
+        Some(name) => Some(
+            GraphStyle::parse(name)
+                .ok_or_else(|| anyhow!("Invalid --graph-style value: {name} (expected: so-far, dot, playhead)"))?,
+        ),
+        None => args.show_graph.then(GraphStyle::default),
+    };
+
     let options = ProcessingOptions {
         fields,
         codec,
         preset,
         hw_accel: args.hw_accel,
-        show_graph: args.show_graph,
+        graph,
         mode,
         interpolate: args.interpolate,
         resolution,
