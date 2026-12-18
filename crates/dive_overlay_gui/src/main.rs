@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use dive_overlay_core::batch::{
-    file_label, plan_runs, probe_clips, process_runs, scan_folder, BatchClip, BatchEvent, DiveRun, FolderContents,
-    LogEntry,
+    file_label, format_remaining, plan_runs, probe_clips, process_runs, scan_folder, BatchClip, BatchEvent, DiveRun,
+    FolderContents, LogEntry,
 };
 use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds, parse_fields,
@@ -85,6 +85,7 @@ enum WorkerEvent {
     /// otherwise leave the UI reading "Processing..." with a still bar.
     Status(String),
     Fps(f64),
+    Remaining(Option<f64>),
     Encoder(String),
     /// `Ok(true)` = every clip finished, `Ok(false)` = stopped early via the
     /// cancel flag (the partial output is still a valid file), `Err` = failed.
@@ -199,6 +200,7 @@ struct App {
     status: String,
     progress: f32,
     fps: f64,
+    remaining_sec: Option<f64>,
     encoder_info: String,
     log_lines: Vec<String>,
     running: bool,
@@ -233,6 +235,7 @@ impl Default for App {
             status: "Ready".to_string(),
             progress: 0.0,
             fps: 0.0,
+            remaining_sec: None,
             encoder_info: String::new(),
             log_lines: Vec::new(),
             running: false,
@@ -284,6 +287,7 @@ impl App {
                     WorkerEvent::Progress(p) => self.progress = p,
                     WorkerEvent::Status(text) => self.status = text,
                     WorkerEvent::Fps(f) => self.fps = f,
+                    WorkerEvent::Remaining(sec) => self.remaining_sec = sec,
                     WorkerEvent::Encoder(desc) => self.encoder_info = desc,
                     WorkerEvent::Done(result) => done = Some(result),
                 }
@@ -1311,7 +1315,10 @@ impl App {
         });
 
         let bar_text = if self.running && self.fps > 0.0 {
-            format!("{}% ({:.1} fps)", self.progress as i32, self.fps)
+            let left = self
+                .remaining_sec
+                .map_or(String::new(), |sec| format!(", {}", format_remaining(sec)));
+            format!("{}% ({:.1} fps{left})", self.progress as i32, self.fps)
         } else {
             format!("{}%", self.progress as i32)
         };
@@ -1413,6 +1420,7 @@ impl App {
         self.status = "Processing...".to_string();
         self.progress = 0.0;
         self.fps = 0.0;
+        self.remaining_sec = None;
         self.encoder_info = String::new();
         self.log_lines.push("Starting processing...".to_string());
 
@@ -1460,8 +1468,14 @@ fn run_worker(
         match event {
             BatchEvent::Log(line) => send(WorkerEvent::Log(line)),
             BatchEvent::Encoder { description, .. } => send(WorkerEvent::Encoder(description)),
-            BatchEvent::Frames { fps, percent, .. } => {
+            BatchEvent::Frames {
+                fps,
+                percent,
+                remaining_sec,
+                ..
+            } => {
                 send(WorkerEvent::Progress(percent));
+                send(WorkerEvent::Remaining(remaining_sec));
                 if let Some(fps) = fps {
                     send(WorkerEvent::Fps(fps));
                 }
@@ -1473,6 +1487,7 @@ fn run_worker(
                     String::new()
                 };
                 send(WorkerEvent::Fps(0.0));
+                send(WorkerEvent::Remaining(None));
                 send(WorkerEvent::Progress((done_sec * 100.0 / total_sec.max(0.001)) as f32));
                 send(WorkerEvent::Status(format!("Combining clips...{position}")));
             }

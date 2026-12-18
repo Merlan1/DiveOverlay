@@ -7,7 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use clap::Parser;
 
 use dive_overlay_core::batch::{
-    file_label, plan_runs, probe_clips, process_runs, scan_folder, BatchClip, BatchEvent, DiveRun, LogEntry,
+    file_label, format_remaining, plan_runs, probe_clips, process_runs, scan_folder, BatchClip, BatchEvent, DiveRun,
+    LogEntry,
 };
 use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, load_samples, parse_column_map, parse_duration_to_seconds,
@@ -352,11 +353,15 @@ fn print_line(line: &str) {
 struct ProgressPrinter {
     /// The cursor is at the end of a counter line.
     mid_line: bool,
+    /// How long the last counter was.
+    width: usize,
 }
 
 impl ProgressPrinter {
     fn counter(&mut self, text: String) {
-        print!("\r{text}   ");
+        // A shorter text has to cover the one before it.
+        let width = std::mem::replace(&mut self.width, text.chars().count());
+        print!("\r{text:width$}");
         let _ = std::io::stdout().flush();
         self.mid_line = true;
     }
@@ -382,13 +387,15 @@ impl ProgressPrinter {
                 done,
                 total,
                 fps,
+                remaining_sec,
                 ..
             } => {
                 let of_total = if total > 0 { format!("/{total}") } else { String::new() };
                 if total > 0 && done >= total {
                     self.counter(format!("[{clip}/{clips}] Frame {done}{of_total} (done)"));
                 } else if let Some(fps) = fps {
-                    self.counter(format!("[{clip}/{clips}] Frame {done}{of_total} ({fps:.1} fps)"));
+                    let left = remaining_sec.map_or(String::new(), |sec| format!(", {}", format_remaining(sec)));
+                    self.counter(format!("[{clip}/{clips}] Frame {done}{of_total} ({fps:.1} fps{left})"));
                 }
             }
             BatchEvent::Combining { done_sec, total_sec } if total_sec > 0.0 => self.counter(format!(

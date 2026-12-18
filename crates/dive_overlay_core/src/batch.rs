@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::csv_data::{format_signed_duration_precise, parse_column_map};
+use crate::csv_data::{format_duration, format_signed_duration_precise, parse_column_map};
 use crate::dives::{ClipPlacement, DiveLog, DiveSpan};
 use crate::error::CoreError;
 use crate::ffprobe::probe_video;
@@ -272,6 +272,9 @@ pub enum BatchEvent {
         fps: Option<f64>,
         /// How much of the whole run is done.
         percent: f32,
+        /// Until every clip of the run is rendered, not counting the time to
+        /// combine them. `None` until it can be told.
+        remaining_sec: Option<f64>,
     },
     /// Joining a dive's clips. `total_sec` is 0 until known.
     Combining {
@@ -281,17 +284,66 @@ pub enum BatchEvent {
 }
 
 /// Frame counts across the whole run, for one continuous progress bar.
-#[derive(Default)]
 struct RunProgress {
+    started: Instant,
     clip_frames: HashMap<PathBuf, u64>,
     total_frames: u64,
     done_frames: u64,
+    /// `None` if some clip doesn't say how long it is.
+    remaining: Option<RemainingTime>,
 }
 
 impl RunProgress {
     fn percent(&self, extra_frames: u64) -> f32 {
         ((self.done_frames + extra_frames) as f64 * 100.0 / self.total_frames.max(1) as f64) as f32
     }
+}
+
+/// Estimates how long a run still takes from the frames done so far.
+#[derive(Debug, Default)]
+struct RemainingTime {
+    /// When progress was last looked at and how far it was.
+    last: Option<(f64, u64)>,
+    frames_per_sec: f64,
+    observed_sec: f64,
+}
+
+impl RemainingTime {
+    /// Speed is averaged over about this long, so that the estimate follows a
+    /// clip that renders slower without jumping at every hiccup.
+    const SMOOTHING_SEC: f64 = 30.0;
+    /// The first frames are slow (the encoder starts up) and say little.
+    const WARM_UP_SEC: f64 = 3.0;
+
+    /// `now_sec` is any clock that only runs forward.
+    fn update(&mut self, now_sec: f64, done: u64, total: u64) -> Option<f64> {
+        let Some((then_sec, done_before)) = self.last else {
+            self.last = Some((now_sec, done));
+            return None;
+        };
+        let elapsed = now_sec - then_sec;
+        if elapsed >= 0.5 {
+            let speed = done.saturating_sub(done_before) as f64 / elapsed;
+            self.observed_sec += elapsed;
+            // A plain average at first, so the start isn't overrated.
+            let weight = elapsed / self.observed_sec.min(Self::SMOOTHING_SEC);
+            self.frames_per_sec += (speed - self.frames_per_sec) * weight.min(1.0);
+            self.last = Some((now_sec, done));
+        }
+        let known = self.observed_sec >= Self::WARM_UP_SEC && self.frames_per_sec > 0.0;
+        known.then(|| total.saturating_sub(done) as f64 / self.frames_per_sec)
+    }
+}
+
+/// `about 12:30 left`, in steps coarse enough not to flicker.
+pub fn format_remaining(remaining_sec: f64) -> String {
+    let step = match remaining_sec {
+        sec if sec < 60.0 => 5.0,
+        sec if sec < 600.0 => 10.0,
+        _ => 60.0,
+    };
+    let rounded = (remaining_sec / step).ceil().max(1.0) * step;
+    format!("about {} left", format_duration(rounded))
 }
 
 /// Renders every dive. `Ok(false)` means cancelled. A run can take hours, so
@@ -304,11 +356,21 @@ pub fn process_runs(
     mut events: impl FnMut(BatchEvent),
 ) -> Result<bool, String> {
     // Probed up front, so the progress covers the whole run, not each dive.
-    let mut progress = RunProgress::default();
+    let mut progress = RunProgress {
+        started: Instant::now(),
+        clip_frames: HashMap::new(),
+        total_frames: 0,
+        done_frames: 0,
+        remaining: Some(RemainingTime::default()),
+    };
     for job in runs.iter().flat_map(|run| &run.jobs) {
         // A clip that can't be read is reported when its turn comes.
         let info = probe_video(&job.video_path).ok();
-        let frames = info.and_then(|info| info.estimated_frames).unwrap_or(0).max(1);
+        let estimated = info.and_then(|info| info.estimated_frames).filter(|frames| *frames > 0);
+        if estimated.is_none() {
+            progress.remaining = None;
+        }
+        let frames = estimated.unwrap_or(1);
         progress.clip_frames.insert(job.video_path.clone(), frames);
         progress.total_frames += frames;
     }
@@ -379,6 +441,7 @@ fn process_run(
     };
 
     let clips = jobs.len();
+    let started = progress.started;
     let mut failed = Vec::new();
     for (index, job) in jobs.iter().enumerate() {
         let clip = index + 1;
@@ -391,6 +454,7 @@ fn process_run(
         let clip_total = progress.clip_frames[&job.video_path];
         let mut last_instant = Instant::now();
         let mut last_done: u64 = 0;
+        let mut remaining = progress.remaining.take();
         let result = process_clip(
             job,
             &log.samples,
@@ -409,14 +473,20 @@ fn process_run(
                     last_instant = Instant::now();
                     last_done = done;
                 }
+                // `total` and `clip_total` may differ; stay within the clip's share.
+                let share = clip_total * done.min(expected) / expected;
+                let remaining_sec = remaining.as_mut().and_then(|remaining| {
+                    let now = started.elapsed().as_secs_f64();
+                    remaining.update(now, progress.done_frames + share, progress.total_frames)
+                });
                 emit(BatchEvent::Frames {
                     clip,
                     clips,
                     done,
                     total,
                     fps,
-                    // `total` and `clip_total` may differ; stay within the clip's share.
-                    percent: progress.percent(clip_total * done.min(expected) / expected),
+                    percent: progress.percent(share),
+                    remaining_sec,
                 });
             },
             |info| {
@@ -427,6 +497,7 @@ fn process_run(
                 })
             },
         );
+        progress.remaining = remaining;
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -501,5 +572,42 @@ fn process_run(
             failed.len(),
             failed.join(", ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaining_time_settles_and_does_not_jump() {
+        let mut remaining = RemainingTime::default();
+        // 10 frames/s, with a hiccup of 2 s in which nothing happens.
+        let mut done = 0;
+        let mut shown = Vec::new();
+        for tick in 0..120 {
+            if !(60..64).contains(&tick) {
+                done += 5;
+            }
+            shown.push(remaining.update(tick as f64 * 0.5, done, 2000));
+        }
+        assert!(shown[..6].iter().all(Option::is_none), "too early to tell");
+        let shown: Vec<f64> = shown.into_iter().flatten().collect();
+        assert!((shown[0] - 196.0).abs() < 3.0, "{}", shown[0]);
+        for pair in shown.windows(2) {
+            assert!(
+                (pair[1] - pair[0]).abs() < 6.0,
+                "jumped from {} to {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn remaining_time_is_shown_in_coarse_steps() {
+        assert_eq!(format_remaining(0.0), "about 00:05 left");
+        assert_eq!(format_remaining(61.0), "about 01:10 left");
+        assert_eq!(format_remaining(3601.0), "about 01:01:00 left");
     }
 }
