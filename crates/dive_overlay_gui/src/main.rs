@@ -592,7 +592,14 @@ impl App {
             return ("-".to_string(), false);
         };
         let Some(sync) = entry.placement.sync else {
-            return ("Not synced".to_string(), false);
+            let text = match entry.placement.suggested_start_sec(&span) {
+                Some(start) => format!(
+                    "Not synced (clocks say {})",
+                    format_signed_duration_precise(start.round())
+                ),
+                None => "Not synced".to_string(),
+            };
+            return (text, false);
         };
         let start = sync.dive_start_sec;
         let end = start + entry.placement.duration_sec;
@@ -602,6 +609,15 @@ impl App {
         let outside = entry.placement.is_outside(&span);
         let warning = if outside { ", outside the log" } else { "" };
         (format!("{} to {}{auto}{warning}", short(start), short(end)), outside)
+    }
+
+    /// The dive time in an unsynced clip's current frame if the camera's and
+    /// the dive computer's clocks agreed, ready for the CSV sync field.
+    fn suggested_dive_time(&self, clip_index: usize) -> Option<String> {
+        let entry = self.entries.get(clip_index)?;
+        let span = self.logs.get(entry.placement.dive?)?.span()?;
+        let dive_sec = entry.placement.suggested_start_sec(&span)? + entry.video_sync_sec;
+        (dive_sec >= 0.0).then(|| format_duration(dive_sec.round()))
     }
 
     /// The settings that only mean anything across several clips of one
@@ -631,14 +647,14 @@ impl App {
         if ui
             .checkbox(
                 &mut self.auto_sync,
-                "Auto-sync each dive's other clips from their recording times",
+                "Auto-sync the other clips from their recording times",
             )
             .changed()
         {
             self.update_clips();
         }
         if self.auto_sync {
-            ui.weak("Sync one clip per dive by hand (Sync preview); the dive's others follow from how much later they started recording. Syncing another by hand overrides it, and the clips nearest to it then follow that one.");
+            ui.weak("Sync one clip by hand (Sync preview); the others follow from how much later they started recording, also on other dives if the logs have a date and time. If a dive is off, sync one of its clips by hand too.");
         }
     }
 
@@ -1023,10 +1039,26 @@ impl App {
                     .get(clip_index)
                     .and_then(|entry| self.entries.get(entry.placement.sync?.from?));
                 if let Some(base) = synced_from {
+                    let other_dive = self
+                        .entries
+                        .get(clip_index)
+                        .is_some_and(|entry| entry.placement.dive != base.placement.dive);
                     ui.weak(format!(
-                        "Synced automatically from {}. Enter the dive time only if the overlay is off.",
-                        file_label(&base.video_path)
+                        "Synced automatically from {}{}. Enter the dive time only if the overlay is off.",
+                        file_label(&base.video_path),
+                        if other_dive { " (another dive)" } else { "" }
                     ));
+                }
+                if let Some(dive_time) = self.suggested_dive_time(clip_index) {
+                    ui.horizontal(|ui| {
+                        ui.weak(format!("The clocks say {dive_time}, but can be minutes off."));
+                        if ui.button("Use").clicked() {
+                            if let Some(preview) = self.preview.as_mut() {
+                                preview.csv_sync_edit = dive_time;
+                                csv_sync_edited = true;
+                            }
+                        }
+                    });
                 }
                 if let Some(error) = self.preview.as_ref().and_then(|p| p.csv_sync_error.as_ref()) {
                     ui.colored_label(egui::Color32::RED, error);
