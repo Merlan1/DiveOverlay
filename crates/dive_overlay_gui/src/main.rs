@@ -1490,6 +1490,65 @@ mod tests {
 
     /// The combine path as the GUI drives it: clips handed over in the wrong
     /// order, joined into one file, with the scratch parts cleaned up.
+    /// Auto-sync through the GUI's own path: only the base clip is synced by
+    /// hand, and the other's placeholder sync must be replaced.
+    #[test]
+    fn run_worker_auto_syncs_clips_from_the_base_clip() {
+        let dir = make_test_dir("run_worker_auto_sync");
+        let csv_path = dir.join("dive.csv");
+        std::fs::write(
+            &csv_path,
+            "sample time (min),sample depth (m)\n0:00,1.0\n5:00,5.0\n15:00,9.0\n",
+        )
+        .unwrap();
+        let clip = |name: &str, timecode: &str| {
+            let source = synth_clip(&dir, &format!("src_{name}"), 1, 30);
+            let path = dir.join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-y", "-v", "error", "-i"])
+                .arg(&source)
+                .args(["-c", "copy", "-timecode", timecode])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            path
+        };
+        let base = clip("base.mp4", "10:00:00:00");
+        let later = clip("later.mp4", "10:05:00:00");
+
+        let mut config = worker_config(
+            csv_path,
+            vec![
+                entry(base.clone(), "2:00", dir.join("base_out.mp4")),
+                entry(later, "0:00", dir.join("later_out.mp4")),
+            ],
+            vec![Field::Time, Field::Depth],
+        );
+        config.auto_sync = Some(AutoSyncConfig { base_clip: base });
+        config.options.mode = OutputMode::Subtitles;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(run_worker(config, &cancel, &tx, &egui::Context::default()).unwrap());
+        drop(tx);
+
+        let logs: Vec<String> = rx
+            .iter()
+            .filter_map(|event| match event {
+                WorkerEvent::Log(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("later.mp4 -> starts at dive time 07:00")),
+            "{logs:?}"
+        );
+        let srt = std::fs::read_to_string(dir.join("later_out.srt")).unwrap();
+        assert!(srt.contains("Dive time: 07:00\nDepth: 5.0 m"), "{srt}");
+    }
+
     #[test]
     fn run_worker_combines_clips_into_one_file_in_dive_order() {
         let dir = make_test_dir("merged");

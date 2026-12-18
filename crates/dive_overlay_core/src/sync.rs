@@ -76,8 +76,8 @@ pub fn parse_datetime_text(value: &str) -> Result<DateTime<Utc>, CoreError> {
 /// Which of a video file's two clocks auto-sync measured the clips against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipStartSource {
-    /// The `tmcd` start timecode -- time of day at record start, stamped
-    /// from the camera's real-time clock at frame resolution. Preferred,
+    /// The `tmcd` start timecode -- time of day at record start, counted by
+    /// the camera at frame resolution. Preferred,
     /// because `creation_time` is quantized to whole seconds and so can be
     /// most of a second off per clip, which a dive overlay shows.
     Timecode,
@@ -114,7 +114,7 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Elapsed seconds between two times of day, assuming both clips belong to
+/// Label seconds between two times of day, assuming both clips belong to
 /// one dive and so are far less than 12 hours apart. A start timecode
 /// carries no date, so a dive spanning midnight would otherwise read as a
 /// ~24 hour jump backwards.
@@ -209,7 +209,11 @@ pub fn compute_auto_sync(
         let info = &infos[idx];
         let delta_sec = match source {
             // `source` is Timecode only when every clip has one.
-            ClipStartSource::Timecode => timecode_delta(base_timecode.unwrap(), info.timecode_sec.unwrap()),
+            // The midnight wrap is a property of the label, so it has to be
+            // undone before converting to real seconds.
+            ClipStartSource::Timecode => {
+                timecode_delta(base_timecode.unwrap(), info.timecode_sec.unwrap()) * info.timecode_rate
+            }
             ClipStartSource::CreationTime => {
                 let start = info.creation_time.ok_or_else(|| {
                     CoreError::Ffprobe(format!(
@@ -281,9 +285,14 @@ mod tests {
     /// `None` produces a clip with only a `creation_time`, which is what the
     /// fallback path has to cope with.
     fn synth_clip(dir: &Path, name: &str, creation_time: &str, timecode: Option<&str>) -> PathBuf {
+        synth_clip_at("30", dir, name, creation_time, timecode)
+    }
+
+    fn synth_clip_at(rate: &str, dir: &Path, name: &str, creation_time: &str, timecode: Option<&str>) -> PathBuf {
         let path = dir.join(name);
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=30:duration=2"])
+        cmd.args(["-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc=size=64x64:rate={rate}:duration=2"))
             .args(["-metadata", &format!("creation_time={creation_time}")]);
         if let Some(tc) = timecode {
             cmd.args(["-timecode", tc]);
@@ -364,6 +373,29 @@ mod tests {
         assert!((jobs[0].dive_start_sec - 118.0).abs() < 0.1);
         // ...and the second, recorded 300 s later, is offset by exactly that.
         assert!((jobs[1].dive_start_sec - 418.0).abs() < 0.1);
+    }
+
+    /// GoPro's case: 29.97 fps with a non-drop timecode, whose label loses
+    /// 3.6 s per hour. A drop-frame label keeps real time and is left alone.
+    #[test]
+    fn auto_sync_corrects_the_drift_of_non_drop_ntsc_timecodes() {
+        let dir = make_dir("auto_sync_ntsc");
+        for (separator, expected) in [(':', 3603.6), (';', 3600.0)] {
+            let clip = |name: &str, hour: u32| {
+                let creation = format!("2025-07-05T{hour}:00:00Z");
+                let timecode = format!("{hour}:00:00{separator}00");
+                synth_clip_at("30000/1001", &dir, name, &creation, Some(&timecode))
+            };
+            let base = clip("base.mp4", 10);
+            let later = clip("later.mp4", 11);
+
+            let mut jobs = vec![job(&base, 0.0), job(&later, 0.0)];
+            let report = compute_auto_sync(&mut jobs, &[], &AutoSyncParams { base_clip: &base }).unwrap();
+
+            assert_eq!(report.source, ClipStartSource::Timecode);
+            let got = jobs[1].dive_start_sec;
+            assert!((got - expected).abs() < 0.02, "{separator}: {got}");
+        }
     }
 
     #[test]

@@ -71,10 +71,10 @@ pub struct VideoInfo {
     /// never as a decode loop's termination condition.
     pub estimated_frames: Option<u64>,
     pub creation_time: Option<DateTime<Utc>>,
-    /// Start-of-recording timecode from the file's `tmcd` track, as
-    /// seconds since local midnight. GoPro (and most action/cinema cameras)
-    /// stamp the time of day at record start here from the camera's RTC,
-    /// at frame resolution -- whereas `creation_time` is quantized to whole
+    /// Start-of-recording timecode from the file's `tmcd` track, as the
+    /// seconds since local midnight its label shows. GoPro (and most
+    /// action/cinema cameras) count frames here continuously, at frame
+    /// resolution -- whereas `creation_time` is quantized to whole
     /// seconds, so this is the more precise of the two clocks for measuring
     /// how far apart two clips of the same dive started.
     ///
@@ -82,6 +82,10 @@ pub struct VideoInfo {
     /// set (`00:00:00:00`). Being a time of *day*, it carries no date and
     /// wraps at midnight -- callers comparing two clips must handle that.
     pub timecode_sec: Option<f64>,
+    /// Real seconds that pass per second of `timecode_sec`: 1.001 for a
+    /// non-drop timecode on NTSC-rate footage (29.97 etc.), otherwise 1. See
+    /// `timecode_rate`.
+    pub timecode_rate: f64,
     /// Container/stream duration in seconds, when ffprobe reports one.
     /// Independent of `estimated_frames` (which derives from `nb_frames`
     /// first) -- used for sizing subtitle-cue generation, where we need the
@@ -162,10 +166,8 @@ pub fn parse_creation_time(text: &str) -> Result<DateTime<Utc>, CoreError> {
 /// seconds since midnight, using `nominal_fps` for the frames field.
 ///
 /// The frames field is counted at the *nominal* rate (30 for 30000/1001
-/// footage), hence the caller rounding its real fps. Drop-frame vs
-/// non-drop only affects how a timecode *advances* through a clip; we read
-/// the start value, which each clip gets stamped freshly from the camera's
-/// clock, so no 1000/1001 correction applies here.
+/// footage), hence the caller rounding its real fps. The result is what the
+/// label says, not real time; see `timecode_rate` for the difference.
 ///
 /// `00:00:00:00` returns `None`: that is what a camera with an unset clock
 /// writes, and treating it as "midnight" would place the clip 12 hours from
@@ -192,6 +194,27 @@ pub fn parse_timecode_seconds(text: &str, nominal_fps: f64) -> Option<f64> {
         30.0
     };
     Some((hours * 3600 + minutes * 60 + seconds) as f64 + frames as f64 / fps)
+}
+
+/// Real seconds that pass while `timecode`'s label advances by one second.
+///
+/// Cameras keep one frame counter running across clips rather than stamping
+/// each clip from a clock. At 30000/1001 fps that counter advances 29.97
+/// times a second, but a non-drop label turns every 30 frames into a second
+/// and so falls 3.6 s behind per hour. Measured on 22 HERO clips spanning
+/// 4 h 21 min: label differences drift 15.9 s from `creation_time`, corrected
+/// ones stay within its one-second rounding.
+///
+/// Drop-frame labels (written with a `;`) skip numbers to make up for exactly
+/// this, and integer frame rates never had the problem.
+fn timecode_rate(timecode: &str, fps: f64) -> f64 {
+    const NTSC: f64 = 1001.0 / 1000.0;
+    let is_ntsc = (fps.round() / fps - NTSC).abs() < 1e-4;
+    if is_ntsc && !timecode.contains(';') {
+        NTSC
+    } else {
+        1.0
+    }
 }
 
 fn parse_ffprobe_json(bytes: &[u8]) -> Result<VideoInfo, CoreError> {
@@ -253,12 +276,13 @@ fn parse_ffprobe_json(bytes: &[u8]) -> Result<VideoInfo, CoreError> {
     // frame rate is meaningful for the frames field, so prefer that one and
     // fall back to whichever other stream carries it.
     let nominal_fps = fps.round();
-    let timecode_sec = video_stream
+    let timecode = video_stream
         .tags
         .get("timecode")
         .or_else(|| parsed.streams.iter().find_map(|s| s.tags.get("timecode")))
-        .or_else(|| parsed.format.as_ref().and_then(|f| f.tags.get("timecode")))
-        .and_then(|tc| parse_timecode_seconds(tc, nominal_fps));
+        .or_else(|| parsed.format.as_ref().and_then(|f| f.tags.get("timecode")));
+    let timecode_sec = timecode.and_then(|tc| parse_timecode_seconds(tc, nominal_fps));
+    let timecode_rate = timecode.map_or(1.0, |tc| timecode_rate(tc, fps));
 
     let duration_sec = video_stream
         .duration
@@ -283,6 +307,7 @@ fn parse_ffprobe_json(bytes: &[u8]) -> Result<VideoInfo, CoreError> {
         estimated_frames,
         creation_time,
         timecode_sec,
+        timecode_rate,
         duration_sec,
         has_audio,
     })
@@ -502,5 +527,15 @@ mod tests {
         assert_eq!(info.width, 64);
         assert_eq!(info.height, 64);
         assert!((info.fps - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn only_non_drop_ntsc_timecodes_run_slow() {
+        let ntsc = 30000.0 / 1001.0;
+        assert_eq!(timecode_rate("12:40:24:19", ntsc), 1.001);
+        assert_eq!(timecode_rate("12:40:24:19", 24000.0 / 1001.0), 1.001);
+        assert_eq!(timecode_rate("12:40:24;19", ntsc), 1.0);
+        assert_eq!(timecode_rate("12:40:24:19", 30.0), 1.0);
+        assert_eq!(timecode_rate("12:40:24:19", 25.0), 1.0);
     }
 }

@@ -90,7 +90,7 @@ cargo run --release --bin dive_overlay_cli -- \
 
 The base clip's own `csv_sync_mmss` (`10:00` above) is the anchor; the other clips' values are ignored and recomputed. `video_sync_sec` is assumed identical across clips (e.g. "film the dive computer for the first few seconds of every clip") — only `csv_sync_sec` is shifted per clip.
 
-Recording times come from each clip's **start timecode** (the `tmcd` track, which cameras stamp with the time of day at record start, at frame resolution), falling back to the container's `creation_time` when any clip has no timecode. The timecode is preferred because `creation_time` is quantized to whole seconds, so it can be most of a second off per clip. Nothing is read from the CSV but its elapsed-time column, so this also works with dive computers that export no wall-clock time at all.
+Recording times come from each clip's **start timecode** (the `tmcd` track, which holds the camera's time of day at record start, at frame resolution), falling back to the container's `creation_time` when any clip has no timecode. The timecode is preferred because `creation_time` is quantized to whole seconds, so it can be most of a second off per clip. Nothing is read from the CSV but its elapsed-time column, so this also works with dive computers that export no wall-clock time at all.
 
 Any clip landing outside the logged dive is reported as a warning — the usual cause is a clip from a *different* dive having been selected.
 
