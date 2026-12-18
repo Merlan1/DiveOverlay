@@ -891,6 +891,10 @@ pub fn process_clip(
     // The decode process should already be at EOF in the normal case; kill
     // defensively on early cancellation.
     let _ = decoder.child.kill();
+    // That may only hit a launcher, which is what Chocolatey installs as
+    // `ffmpeg`. The real one then lives on until it can't write any more, and
+    // waiting for its stderr to end would take forever.
+    drop(decoder.stdout);
     let decoder_status = decoder.child.wait();
     let decoder_ok = cancelled || decoder_status.as_ref().map(|s| s.success()).unwrap_or(false);
     let decoder_stderr = finish_stderr(decoder.stderr, "ffmpeg-decode", decoder_ok);
