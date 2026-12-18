@@ -326,6 +326,20 @@ fn resolve_from_map(
     }
 }
 
+/// Reads a cell of the elapsed-time column. A plain number is in the unit the
+/// header names, so `0.5` under `sample time (min)` is 30 s. `mm:ss` means the
+/// same under any header, and dive computers do write it under `(min)`.
+fn parse_elapsed_sec(value: &str, header: &str) -> Result<f64, CoreError> {
+    let header = header.to_lowercase();
+    let in_minutes = header.contains("(min)") || header.contains("[min]");
+    let seconds = parse_duration_to_seconds(&value.replace(',', "."))?;
+    Ok(if in_minutes && !value.contains(':') {
+        seconds * 60.0
+    } else {
+        seconds
+    })
+}
+
 pub fn load_samples(csv_path: &Path, column_map: &HashMap<String, String>) -> Result<Vec<DiveSample>, CoreError> {
     load_samples_from_bytes(&fs::read(csv_path)?, column_map)
 }
@@ -373,7 +387,7 @@ pub fn load_samples_from_bytes(
             continue;
         }
 
-        let elapsed_sec = parse_duration_to_seconds(time_raw)?;
+        let elapsed_sec = parse_elapsed_sec(time_raw, &headers[time_idx])?;
         samples.push(DiveSample {
             elapsed_sec,
             depth_m: parse_optional_float(record.get(depth_idx)),
@@ -418,6 +432,22 @@ mod tests {
         assert_eq!(parse_duration_to_seconds("1:30").unwrap(), 90.0);
         assert_eq!(parse_duration_to_seconds("1:00:00").unwrap(), 3600.0);
         assert_eq!(parse_duration_to_seconds("5.5").unwrap(), 5.5);
+    }
+
+    fn elapsed(csv: &str) -> Vec<f64> {
+        let samples = load_samples_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap();
+        samples.iter().map(|s| s.elapsed_sec).collect()
+    }
+
+    #[test]
+    fn plain_numbers_are_minutes_if_the_header_says_so() {
+        for header in ["sample time (min)", "Time [MIN]"] {
+            let csv = format!("{header},depth\n0.5,1\n\"1,5\",2\n2,3\n");
+            assert_eq!(elapsed(&csv), [30.0, 90.0, 120.0], "{header}");
+        }
+        assert_eq!(elapsed("sample time (min),depth\n0:10,1\n1:30,2\n"), [10.0, 90.0]);
+        assert_eq!(elapsed("sample time,depth\n0.5,1\n90,2\n"), [0.5, 90.0]);
+        assert_eq!(elapsed("sample time (s),depth\n10,1\n90,2\n"), [10.0, 90.0]);
     }
 
     #[test]
