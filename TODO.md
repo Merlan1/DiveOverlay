@@ -4,7 +4,25 @@
 
 - [x] Verify and implement NVIDIA/AMD Hardware acceleration (NVENC confirmed on RTX 2070; AMF confirmed on an AMD iGPU — all of QSV/NVENC/AMF are in `ENABLED_HW_CANDIDATES`)
 
-- [ ] Replace linear interpolation (`--interpolate` / GUI checkbox) with a Fourier-transform-based reconstruction for smoother inter-sample estimates. Note: dive-computer samples are sparse and irregularly spaced, so a spline/cubic fit may suit this data better than FFT-based reconstruction — worth evaluating both.
+- [x] ~~Replace linear interpolation with a Fourier or spline based one.~~ Evaluated and
+  not worth it. Three real dives (2 s samples), thinned out and compared with the
+  samples that were left out, root mean square error in cm:
+
+  | Dive, samples kept | hold | linear | PCHIP | Akima | cubic spline | Fourier |
+  |---|---|---|---|---|---|---|
+  | TG1, every 2nd | 20.9 | 12.6 | 12.3 | 12.4 | 11.8 | 12.3 |
+  | TG1, every 5th | 35.1 | 23.5 | 23.6 | 23.8 | 24.3 | 24.9 |
+  | TG1, every 10th | 49.2 | 28.0 | 28.4 | 28.4 | 28.8 | 28.8 |
+  | TG2, every 2nd | 19.3 | 12.6 | 12.4 | 12.7 | 12.2 | 13.3 |
+  | TG2, every 5th | 29.4 | 19.7 | 20.0 | 19.8 | 20.4 | 21.6 |
+  | TG2, every 10th | 43.0 | 24.5 | 25.7 | 25.8 | 26.2 | 27.2 |
+  | TG3, every 2nd | 18.5 | 10.5 | 10.3 | 10.4 | 10.2 | 11.3 |
+  | TG3, every 5th | 31.5 | 19.5 | 19.6 | 19.5 | 20.0 | 20.9 |
+  | TG3, every 10th | 43.8 | 26.3 | 26.7 | 26.7 | 27.0 | 29.1 |
+
+  At best a spline gains 8 mm where the display shows 10 cm steps, and it
+  overshoots to depths above the surface.
+
 - [x] Add an output-resolution toggle (`--resolution` / GUI dropdown): original (default), 4k, 1080p, 720p. Downscales only, preserves aspect ratio, applied in the decoder so the pipe, the drawing and the encode all shrink together.
 
 - [x] Replace the rgb24 pipe with planar YUV 4:2:0. Frames now cross both
@@ -27,15 +45,17 @@
   +15% where it mattered (4K with a hardware encoder). The 1080p row is flat
   because the bottleneck there has moved to the HEVC decode.
 
-- [ ] **Remaining bottleneck: the frame loop is single-threaded.** `process_clip`
-  serializes read -> draw -> write on one thread while 12 cores sit partly
-  idle. Moving the overlay draw to a worker with a small frame queue would let
-  decode and draw overlap the encode. Ceiling is modest -- drawing is ~6% of
-  runtime and decode ~13% -- so this is worth doing only after measuring
-  again, and only for the hardware-encoder configurations where the encode no
-  longer dominates.
+- [x] **Run the frame loop on several threads.** Reading, drawing and writing now
+  overlap. 274 frames of 5.3K footage on an RTX 2070, four interleaved runs each,
+  average seconds before -> after:
 
-  Do not chase the drawing code on its own: it is ~6% of runtime, and
-  `--show-graph` costs ~1%. Benchmark on `test_clip0.MP4`, never on `lavfi`
-  sources -- x264's speed collapses on real content while fixed-function
-  encoders barely move, so synthetic clips rank the encoders backwards.
+  | Configuration | before | after |
+  |---|---|---|
+  | original + hevc + `--hw-accel` | 14.7 | 12.3 |
+  | `--resolution 1080p --hw-accel` | 6.3 | 5.9 |
+  | `--resolution 4k --hw-accel` | 9.2 | 8.9 |
+  | `--resolution 1080p` (libx264) | 7.5 | 7.7 (noise) |
+
+  Benchmark on real footage, never on `lavfi` sources -- x264's speed collapses on
+  real content while fixed-function encoders barely move, so synthetic clips rank
+  the encoders backwards.
