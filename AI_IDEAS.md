@@ -25,15 +25,13 @@ Part of other commits, so not revertible by themselves: saved layouts under a na
 
 ## Decisions to check
 
-- **#29, update check:** stays on GitHub. The Forgejo is on a private network, so users can't reach its releases. Publishing a version on GitHub therefore remains a step by hand.
-- **#29, Windows build:** cross-compiled with MinGW in the existing Linux container instead of a Windows runner.
+- **#29:** CI only runs format, Clippy and the tests. Windows and Linux builds and releases from tags were written, then taken out again on request; they're in commit `9b61edf`. The update check stays on GitHub, as users can't reach the private Forgejo.
 - **#37:** the transparent video has no sound, and clips of different sizes can't be combined in that mode.
 - **#40:** built, although the gain is small: 16% less time at 5.3K with HEVC, 5% at 1080p and 3% at 4K, all with NVENC. Nothing with software encoders.
 - **#41:** not built, see below.
 
 ## Not verified
 
-- **#29:** the workflow has only been checked for syntax. It runs for the first time when it's pushed, and the release job only on a tag.
 - **#37:** not opened in DaVinci Resolve, Premiere or Final Cut. ffmpeg reads the transparency back correctly.
 - **#34:** deco and gas in UDDF follow the specification, not a real export. The test dives contain neither.
 - **#36:** the quality levels of AMD and Intel encoders. Only their arguments are tested.

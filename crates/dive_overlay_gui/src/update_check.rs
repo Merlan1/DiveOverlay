@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-/// On GitHub, though releases are built on a private Forgejo: users can't reach
+/// On GitHub, though development happens on a private Forgejo: users can't reach
 /// that one.
 const REPO: &str = "Merlan1/DiveOverlay";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
