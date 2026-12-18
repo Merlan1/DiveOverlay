@@ -31,7 +31,7 @@ Binaries land in `target/release/dive_overlay_cli(.exe)` and `target/release/div
 
 ## CSV format
 
-Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Use `--column-map` to override auto-detection.
+Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Columns may be separated by commas, semicolons or tabs, and decimals may use a point or a comma. Elapsed time is `mm:ss` or `hh:mm:ss`; a plain number counts as minutes if the header contains `(min)`, otherwise as seconds. Use `--column-map` to override auto-detection.
 
 ## Usage
 

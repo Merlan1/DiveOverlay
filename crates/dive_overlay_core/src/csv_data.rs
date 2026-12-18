@@ -13,6 +13,40 @@ fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
+/// The delimiter used most in the header row, not counting quoted text.
+/// German spreadsheets write `;`, since `,` is their decimal separator.
+fn detect_delimiter(bytes: &[u8]) -> u8 {
+    let mut counts = [(b',', 0), (b';', 0), (b'\t', 0)];
+    let mut quoted = false;
+    for &byte in bytes.trim_ascii_start() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b'\n' | b'\r' if !quoted => break,
+            _ if !quoted => counts
+                .iter_mut()
+                .filter(|(delimiter, _)| *delimiter == byte)
+                .for_each(|(_, n)| *n += 1),
+            _ => {}
+        }
+    }
+    let mut best = counts[0];
+    for candidate in counts {
+        if candidate.1 > best.1 {
+            best = candidate;
+        }
+    }
+    best.0
+}
+
+/// The one way to open a dive log, so every reader agrees on its format.
+fn csv_reader(bytes: &[u8]) -> csv::Reader<&[u8]> {
+    let bytes = strip_bom(bytes);
+    csv::ReaderBuilder::new()
+        .flexible(true)
+        .delimiter(detect_delimiter(bytes))
+        .from_reader(bytes)
+}
+
 fn normalize_header(h: &str) -> String {
     h.trim().trim_matches('"').to_string()
 }
@@ -136,8 +170,7 @@ pub fn find_column_index(headers: &[String], candidates: &[&str]) -> Option<usiz
 
 pub fn read_csv_headers(csv_path: &Path) -> Result<Vec<String>, CoreError> {
     let bytes = fs::read(csv_path)?;
-    let bytes = strip_bom(&bytes);
-    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(bytes);
+    let mut reader = csv_reader(&bytes);
     let headers = reader.headers()?.iter().map(normalize_header).collect::<Vec<_>>();
     if headers.is_empty() {
         return Err(CoreError::NoHeader);
@@ -198,7 +231,7 @@ fn datetime_column_indices(
 /// if the CSV doesn't say or says it in an unknown format. Meant for telling
 /// several dives apart, so not knowing is fine and never an error.
 pub fn dive_start_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>) -> Option<NaiveDateTime> {
-    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(strip_bom(bytes));
+    let mut reader = csv_reader(bytes);
     let headers = reader.headers().ok()?.iter().map(normalize_header).collect::<Vec<_>>();
     let (date_idx, clock_idx) = datetime_column_indices(&headers, column_map).ok()?;
     let record = reader.records().next()?.ok()?;
@@ -219,8 +252,7 @@ pub fn dive_start_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>)
 /// date/clock values without loading the full sample set.
 pub fn read_first_row_columns(csv_path: &Path, columns: &[&str]) -> Result<Option<Vec<String>>, CoreError> {
     let bytes = fs::read(csv_path)?;
-    let bytes = strip_bom(&bytes);
-    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(bytes.as_ref());
+    let mut reader = csv_reader(&bytes);
     let headers = reader.headers()?.iter().map(normalize_header).collect::<Vec<_>>();
     if headers.is_empty() {
         return Err(CoreError::NoHeader);
@@ -350,8 +382,7 @@ pub fn load_samples_from_bytes(
     bytes: &[u8],
     column_map: &HashMap<String, String>,
 ) -> Result<Vec<DiveSample>, CoreError> {
-    let bytes = strip_bom(bytes);
-    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(bytes);
+    let mut reader = csv_reader(bytes);
     let headers = reader.headers()?.iter().map(normalize_header).collect::<Vec<_>>();
     if headers.is_empty() {
         return Err(CoreError::NoHeader);
@@ -417,6 +448,39 @@ mod tests {
         );
         assert_eq!(start("sample time (min),depth\n0:02,1.6\n"), None);
         assert_eq!(start("date,time,sample time,depth\nyesterday,noon,0:02,1\n"), None);
+    }
+
+    #[test]
+    fn every_reader_detects_the_delimiter() {
+        let dir = std::env::temp_dir().join("dive_overlay_csv_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = [
+            ["date", "time", "\"sample time (min)\"", "\"depth, (m)\"", "temperature"],
+            ["06.09.2026", "12:37:01", "0:10", "\"1,5\"", "\"21,0\""],
+            ["06.09.2026", "12:37:01", "0:20", "\"2,5\"", ""],
+        ];
+        for (name, delimiter) in [("comma", ","), ("semicolon", ";"), ("tab", "\t")] {
+            let csv = format!("\u{feff}{}\r\n", rows.map(|row| row.join(delimiter)).join("\r\n"));
+            let path = dir.join(format!("{name}.csv"));
+            std::fs::write(&path, &csv).unwrap();
+
+            let samples = load_samples(&path, &HashMap::new()).unwrap();
+            let read: Vec<_> = samples.iter().map(|s| (s.elapsed_sec, s.depth_m, s.temp_c)).collect();
+            assert_eq!(read, [(10.0, Some(1.5), Some(21.0)), (20.0, Some(2.5), None)], "{name}");
+            assert_eq!(read_csv_headers(&path).unwrap().len(), 5, "{name}");
+            let first = read_first_row_columns(&path, &["time"]).unwrap().unwrap();
+            assert_eq!(first, ["12:37:01"], "{name}");
+            let start = dive_start_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap();
+            assert_eq!(start.to_string(), "2026-09-06 12:37:01", "{name}");
+        }
+    }
+
+    #[test]
+    fn unquoted_decimal_commas_work_with_semicolons() {
+        let csv = "sample time (min);depth\n0,5;1,5\n1,0;2,5\n";
+        let samples = load_samples_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap();
+        let read: Vec<_> = samples.iter().map(|s| (s.elapsed_sec, s.depth_m)).collect();
+        assert_eq!(read, [(30.0, Some(1.5)), (60.0, Some(2.5))]);
     }
 
     fn dive_csv_path() -> std::path::PathBuf {
