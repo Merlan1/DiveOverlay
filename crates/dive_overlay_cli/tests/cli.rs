@@ -373,3 +373,31 @@ fn combined_videos_keep_every_frame_and_the_color_tags() {
         assert_eq!(found, "bt709,bt709,bt709,120", "{name}");
     }
 }
+
+#[test]
+fn a_test_run_renders_an_excerpt_to_its_own_file() {
+    let dir = make_dir("test_export");
+    let clip = synth_clip(&dir, "input.mp4", 3, 10);
+    let csv = write_csv(&dir);
+    let output = dir.join("input_overlay.mp4");
+    std::fs::write(&output, "the real one").unwrap();
+
+    // Copying can't cut as exactly as encoding.
+    for (mode, tolerance) in [("overlay", 0.11), ("subtitles", 0.35)] {
+        let args = ["--mode", mode, "--test=1", "--test-start=1"];
+        let (ok, _, err) = run(&args, &[("--csv", &csv), ("--video", &clip)]);
+        assert!(ok, "{err}");
+        let info = dive_overlay_core::ffprobe::probe_video(&dir.join("input_overlay_test.mp4")).unwrap();
+        assert!(
+            (info.duration_sec.unwrap() - 1.0).abs() < tolerance,
+            "{mode}: {:?}",
+            info.duration_sec
+        );
+    }
+    let subtitles = std::fs::read_to_string(dir.join("input_overlay_test.srt")).unwrap();
+    assert!(
+        subtitles.contains("Dive time: 00:01") && !subtitles.contains("00:00\n"),
+        "{subtitles}"
+    );
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "the real one");
+}

@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use image::RgbImage;
 
 use crate::error::CoreError;
-use crate::ffprobe::{probe_video, ColorTags};
+use crate::ffprobe::{probe_video, ColorTags, VideoInfo};
 use crate::model::{ClipJob, DiveSample, Field, DEFAULT_FIELDS};
 use crate::overlay::{build_overlay_lines, draw_depth_graph_yuv, draw_overlay_yuv, GraphStyle, Look, OverlayCache};
 use crate::subtitle::build_srt;
@@ -592,6 +592,39 @@ pub struct ProcessingOptions {
     /// Ignored in `OutputMode::Subtitles`, which re-muxes losslessly and so
     /// cannot resize without defeating its own purpose.
     pub resolution: OutputResolution,
+    /// Only this part of each clip instead of all of it.
+    pub excerpt: Option<Excerpt>,
+}
+
+/// A part of a clip, to try the settings out on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Excerpt {
+    pub start_sec: f64,
+    pub duration_sec: f64,
+}
+
+impl Excerpt {
+    pub const DEFAULT_DURATION_SEC: f64 = 10.0;
+
+    /// Cut to what the clip has, and starting exactly at a frame, so that the
+    /// excerpt shows the same overlay as that frame does in the whole clip.
+    pub(crate) fn within(self, info: &VideoInfo) -> Result<Excerpt, CoreError> {
+        let start_sec = (self.start_sec.max(0.0) * info.fps).round() / info.fps;
+        let length = info.duration_sec.unwrap_or(f64::INFINITY);
+        if start_sec >= length {
+            return Err(CoreError::Other(format!(
+                "The test would start at {start_sec:.1} s, but the clip is only {length:.1} s long."
+            )));
+        }
+        Ok(Excerpt {
+            start_sec,
+            duration_sec: self.duration_sec.max(1.0 / info.fps).min(length - start_sec),
+        })
+    }
+
+    pub(crate) fn frames(self, fps: f64) -> u64 {
+        ((self.duration_sec * fps).round() as u64).max(1)
+    }
 }
 
 impl Default for ProcessingOptions {
@@ -607,6 +640,7 @@ impl Default for ProcessingOptions {
             interpolate: false,
             look: Look::default(),
             resolution: OutputResolution::Original,
+            excerpt: None,
         }
     }
 }
@@ -718,18 +752,22 @@ fn spawn_decoder(
     fps: f64,
     scale_to: Option<(u32, u32)>,
     range: ColorRange,
+    excerpt: Option<Excerpt>,
 ) -> Result<DecodeProcess, CoreError> {
     let fps_arg = format!("{fps}");
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-nostdin", "-v", "error", "-i"]).arg(video_path).args([
-        "-an",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        range.raw_pixel_format(),
-    ]);
+    cmd.args(["-nostdin", "-v", "error"]);
+    if let Some(excerpt) = excerpt {
+        cmd.args(["-ss", &format!("{:.6}", excerpt.start_sec)]);
+    }
+    cmd.arg("-i")
+        .arg(video_path)
+        .args(["-an", "-f", "rawvideo", "-pix_fmt", range.raw_pixel_format()]);
     if let Some((width, height)) = scale_to {
         cmd.args(["-vf", &format!("scale={width}:{height}")]);
+    }
+    if let Some(excerpt) = excerpt {
+        cmd.args(["-frames:v", &excerpt.frames(fps).to_string()]);
     }
     let mut child = cmd
         .args(["-fps_mode", "cfr", "-r", &fps_arg, "pipe:1"])
@@ -821,6 +859,7 @@ fn spawn_encoder(
     range: ColorRange,
     color_tags: &ColorTags,
     duration_sec: Option<f64>,
+    excerpt: Option<Excerpt>,
 ) -> Result<EncodeProcess, CoreError> {
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -846,12 +885,15 @@ fn spawn_encoder(
         "-pix_fmt",
         range.raw_pixel_format(),
     ])
-    .args(["-s", &size_arg, "-r", &fps_arg, "-i", "pipe:0"])
-    .arg("-i")
-    .arg(original_input)
-    .args(["-map", "0:v:0", "-map", "1:a:0?"])
-    .args(["-c:v", encoder_name])
-    .args(&extra_args);
+    .args(["-s", &size_arg, "-r", &fps_arg, "-i", "pipe:0"]);
+    if let Some(excerpt) = excerpt {
+        cmd.args(["-ss", &format!("{:.6}", excerpt.start_sec)]);
+    }
+    cmd.arg("-i")
+        .arg(original_input)
+        .args(["-map", "0:v:0", "-map", "1:a:0?"])
+        .args(["-c:v", encoder_name])
+        .args(&extra_args);
     if let Some(filter) = color_tags.filter() {
         cmd.args(["-vf", &filter]);
     }
@@ -936,8 +978,9 @@ pub fn process_clip(
     }
 
     let range = ColorRange::from_full_range_flag(info.full_range);
+    let excerpt = options.excerpt.map(|excerpt| excerpt.within(&info)).transpose()?;
 
-    let mut decoder = spawn_decoder(&job.video_path, info.fps, scale_to, range)?;
+    let mut decoder = spawn_decoder(&job.video_path, info.fps, scale_to, range, excerpt)?;
     let mut encoder = spawn_encoder(
         &job.output_path,
         &job.video_path,
@@ -947,12 +990,17 @@ pub fn process_clip(
         options,
         range,
         &info.color_tags,
-        info.duration_sec,
+        excerpt.map(|excerpt| excerpt.duration_sec).or(info.duration_sec),
+        excerpt,
     )?;
     on_encoder(&encoder.info);
 
     let frame_size = Yuv420Frame::buffer_size(out_width, out_height);
-    let total_estimate = info.estimated_frames.unwrap_or(0);
+    let total_estimate = match excerpt {
+        Some(excerpt) => excerpt.frames(info.fps),
+        None => info.estimated_frames.unwrap_or(0),
+    };
+    let start_sec = job.dive_start_sec + excerpt.map_or(0.0, |excerpt| excerpt.start_sec);
 
     let mut buf = vec![0u8; frame_size];
     let mut frame_idx: u64 = 0;
@@ -979,8 +1027,7 @@ pub fn process_clip(
         let mut img = Yuv420Frame::from_raw(out_width, out_height, std::mem::take(&mut buf))
             .ok_or_else(|| CoreError::Ffmpeg("Invalid frame size".to_string()))?;
 
-        let video_sec = frame_idx as f64 / info.fps;
-        let dive_sec = job.dive_start_sec + video_sec;
+        let dive_sec = start_sec + frame_idx as f64 / info.fps;
 
         let lines = build_overlay_lines(
             &options.fields,
@@ -1087,12 +1134,16 @@ pub fn process_clip_subtitles(
         .duration_sec
         .or_else(|| info.estimated_frames.map(|frames| frames as f64 / info.fps))
         .unwrap_or(0.0);
+    let excerpt = options.excerpt.map(|excerpt| excerpt.within(&info)).transpose()?;
+    let (start_sec, video_duration_sec) = excerpt.map_or((0.0, video_duration_sec), |excerpt| {
+        (excerpt.start_sec, excerpt.duration_sec)
+    });
 
     let srt = build_srt(
         &options.fields,
         samples,
         times,
-        job.dive_start_sec,
+        job.dive_start_sec + start_sec,
         video_duration_sec,
         options.interpolate,
         options.look.units,
@@ -1108,8 +1159,14 @@ pub fn process_clip_subtitles(
 
     progress(0, 1);
 
-    let mut child = Command::new("ffmpeg")
-        .args(["-y", "-nostdin", "-v", "error", "-i"])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-nostdin", "-v", "error"]);
+    if let Some(excerpt) = excerpt {
+        let (start, duration) = (excerpt.start_sec.to_string(), excerpt.duration_sec.to_string());
+        cmd.args(["-ss", &start, "-t", &duration]);
+    }
+    let mut child = cmd
+        .arg("-i")
         .arg(&job.video_path)
         .arg("-i")
         .arg(&srt_path)
@@ -1710,6 +1767,24 @@ mod tests {
             hw_accel,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_excerpt_starts_on_a_frame_and_ends_with_the_clip() {
+        let dir = make_test_dir("excerpt");
+        let clip = synth_clip(&dir, "input.mp4", 2, 10);
+        let info = probe_video(&clip).unwrap();
+        let excerpt = |start_sec, duration_sec| {
+            let excerpt = Excerpt {
+                start_sec,
+                duration_sec,
+            };
+            let cut = excerpt.within(&info)?;
+            Ok::<_, CoreError>((cut.start_sec, cut.frames(info.fps)))
+        };
+        assert_eq!(excerpt(0.0, 1.0).unwrap(), (0.0, 10));
+        assert_eq!(excerpt(1.04, 10.0).unwrap(), (1.0, 10));
+        assert!(excerpt(2.5, 1.0).unwrap_err().to_string().contains("only 2.0 s long"));
     }
 
     #[test]

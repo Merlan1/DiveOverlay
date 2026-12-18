@@ -105,7 +105,11 @@ pub fn scan_folder(folder: &Path) -> Result<FolderContents, CoreError> {
         matching.cloned().collect()
     };
     let mut videos = with_extension(&VIDEO_EXTENSIONS);
-    let outputs: Vec<PathBuf> = videos.iter().map(|path| derive_output_path(path, None)).collect();
+    let outputs: Vec<PathBuf> = videos
+        .iter()
+        .map(|path| derive_output_path(path, None))
+        .flat_map(|output| [test_output_path(&output), output])
+        .collect();
     let found = videos.len();
     videos.retain(|path| !outputs.contains(path));
     let mut logs = with_extension(&LOG_EXTENSIONS);
@@ -254,6 +258,27 @@ pub fn plan_runs(logs: &[LogEntry], clips: &[BatchClip], merge_output: Option<&P
     (runs, lines)
 }
 
+/// Reduces a run to one clip, for trying the settings out on an excerpt of it.
+/// The result gets a name of its own, next to where the real one goes. Takes
+/// the first clip if `video` is `None`.
+pub fn test_run(runs: Vec<DiveRun>, video: Option<&Path>) -> Option<DiveRun> {
+    let wanted = |job: &ClipJob| video.is_none_or(|video| job.video_path == video);
+    runs.into_iter().find_map(|run| {
+        let mut job = run.jobs.into_iter().find(wanted)?;
+        job.output_path = test_output_path(&job.output_path);
+        Some(DiveRun {
+            jobs: vec![job],
+            merge_output: None,
+            ..run
+        })
+    })
+}
+
+fn test_output_path(output: &Path) -> PathBuf {
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    output.with_file_name(format!("{stem}_test.mp4"))
+}
+
 /// What [`process_runs`] reports while it works.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BatchEvent {
@@ -369,7 +394,10 @@ pub fn process_runs(
     for job in runs.iter().flat_map(|run| &run.jobs) {
         // A clip that can't be read is reported when its turn comes.
         let info = probe_video(&job.video_path).ok();
-        let estimated = info.and_then(|info| info.estimated_frames).filter(|frames| *frames > 0);
+        let estimated = info.and_then(|info| match options.excerpt {
+            Some(excerpt) => excerpt.within(&info).ok().map(|excerpt| excerpt.frames(info.fps)),
+            None => info.estimated_frames.filter(|frames| *frames > 0),
+        });
         if estimated.is_none() {
             progress.remaining = None;
         }

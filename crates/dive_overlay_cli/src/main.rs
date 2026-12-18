@@ -7,8 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use clap::Parser;
 
 use dive_overlay_core::batch::{
-    file_label, format_remaining, plan_runs, probe_clips, process_runs, scan_folder, BatchClip, BatchEvent, DiveRun,
-    LogEntry,
+    file_label, format_remaining, plan_runs, probe_clips, process_runs, scan_folder, test_run, BatchClip, BatchEvent,
+    DiveRun, LogEntry,
 };
 use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, load_samples, parse_column_map, parse_duration_to_seconds,
@@ -17,7 +17,7 @@ use dive_overlay_core::csv_data::{
 use dive_overlay_core::dives::{place_clips, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::ensure_ffmpeg_available;
 use dive_overlay_core::overlay::{GraphStyle, Look};
-use dive_overlay_core::pipeline::{Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality};
+use dive_overlay_core::pipeline::{Codec, Excerpt, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality};
 use dive_overlay_core::sync::{compute_auto_sync, derive_output_path, parse_clip_spec, AutoSyncParams};
 use dive_overlay_core::units::UnitSystem;
 use dive_overlay_core::{ClipJob, CoreError};
@@ -124,6 +124,16 @@ struct Args {
     /// subtitle track, toggleable on/off in the player, instead of overlay)
     #[arg(long, default_value = "overlay")]
     mode: String,
+
+    /// Only renders a few seconds of one clip, to try the settings out: the
+    /// first clip, for 10 seconds unless you give a number. Written next to the
+    /// real output with _test appended
+    #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "10")]
+    test: Option<f64>,
+
+    /// Where in the clip the test starts, in seconds
+    #[arg(long, default_value_t = 0.0, requires = "test")]
+    test_start: f64,
 
     /// Derives every clip's CSV sync from one manually-synced base clip and
     /// how much later each clip started recording (from its start timecode,
@@ -515,6 +525,10 @@ fn main() -> Result<()> {
         interpolate: args.interpolate,
         look: Look { units },
         resolution,
+        excerpt: args.test.map(|duration_sec| Excerpt {
+            start_sec: args.test_start,
+            duration_sec,
+        }),
     };
 
     let single = match (&args.folder, args.csv.as_slice()) {
@@ -533,7 +547,10 @@ fn main() -> Result<()> {
         },
         _ => None,
     };
-    let runs = match single {
+    if args.test.is_some_and(|duration| duration <= 0.0) || args.test_start < 0.0 {
+        bail!("--test and --test-start must be positive numbers of seconds");
+    }
+    let mut runs = match single {
         Some((csv, samples)) => {
             let log = DiveLog {
                 label: None,
@@ -545,6 +562,10 @@ fn main() -> Result<()> {
         }
         None => plan_several_dives(&args, jobs)?,
     };
+
+    if args.test.is_some() {
+        runs = test_run(runs, None).into_iter().collect();
+    }
 
     if args.dry_run {
         print_dry_run(&runs);

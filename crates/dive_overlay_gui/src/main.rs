@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use dive_overlay_core::batch::{
-    file_label, format_remaining, has_extension, plan_runs, probe_clips, process_runs, scan_folder, BatchClip,
-    BatchEvent, DiveRun, FolderContents, LogEntry, VIDEO_EXTENSIONS,
+    file_label, format_remaining, has_extension, plan_runs, probe_clips, process_runs, scan_folder, test_run,
+    BatchClip, BatchEvent, DiveRun, FolderContents, LogEntry, VIDEO_EXTENSIONS,
 };
 use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds,
@@ -18,7 +18,7 @@ use dive_overlay_core::import::LOG_EXTENSIONS;
 use dive_overlay_core::model::FIELDS;
 use dive_overlay_core::overlay::{build_overlay_lines, draw_depth_graph, draw_overlay, OverlayCache, GRAPH_STYLES};
 use dive_overlay_core::pipeline::{
-    extract_frame_at, OutputMode, ProcessingOptions, CODECS, OUTPUT_RESOLUTIONS, PRESETS, QUALITIES,
+    extract_frame_at, Excerpt, OutputMode, ProcessingOptions, CODECS, OUTPUT_RESOLUTIONS, PRESETS, QUALITIES,
 };
 use dive_overlay_core::settings::Settings;
 use dive_overlay_core::units::UNIT_SYSTEMS;
@@ -188,6 +188,7 @@ struct App {
     logs: Vec<LogEntry>,
     settings: Settings,
     merge_output: String,
+    test_excerpt: Excerpt,
     entries: Vec<ClipEntry>,
     selected: Option<usize>,
     status: String,
@@ -212,6 +213,10 @@ impl Default for App {
             logs: Vec::new(),
             settings: Settings::default(),
             merge_output: String::new(),
+            test_excerpt: Excerpt {
+                start_sec: 0.0,
+                duration_sec: Excerpt::DEFAULT_DURATION_SEC,
+            },
             entries: Vec::new(),
             selected: None,
             status: "Ready".to_string(),
@@ -1397,13 +1402,27 @@ impl App {
                 .add_enabled(!self.running, egui::Button::new("Start processing"))
                 .clicked()
             {
-                self.start_processing(ctx);
+                self.start_processing(ctx, None);
             }
             if ui.add_enabled(self.running, egui::Button::new("Cancel")).clicked() {
                 self.cancel_flag.store(true, Ordering::Relaxed);
                 self.log_lines.push("Cancel requested...".to_string());
                 self.status = "Cancelling...".to_string();
             }
+            ui.separator();
+            let button = ui.add_enabled(!self.running, egui::Button::new("Test export"));
+            if button
+                .on_hover_text("Renders a few seconds of the selected clip with these settings, as a separate file")
+                .clicked()
+            {
+                self.start_processing(ctx, Some(self.test_excerpt));
+            }
+            let seconds = |value| egui::DragValue::new(value).suffix(" s").speed(0.5);
+            ui.label("from");
+            ui.add(seconds(&mut self.test_excerpt.start_sec).range(0.0..=f64::MAX));
+            ui.label("for");
+            ui.add(seconds(&mut self.test_excerpt.duration_sec).range(1.0..=600.0));
+            ui.separator();
             ui.label(&self.status);
         });
 
@@ -1427,7 +1446,8 @@ impl App {
             });
     }
 
-    fn start_processing(&mut self, ctx: &egui::Context) {
+    /// Renders everything, or with `test` just that part of the selected clip.
+    fn start_processing(&mut self, ctx: &egui::Context, test: Option<Excerpt>) {
         if self.running {
             return;
         }
@@ -1460,7 +1480,7 @@ impl App {
             }
         }
 
-        let merge_output = if self.settings.merge {
+        let merge_output = if self.settings.merge && test.is_none() {
             let trimmed = self.merge_output.trim();
             if trimmed.is_empty() {
                 self.log_lines
@@ -1472,7 +1492,17 @@ impl App {
             None
         };
 
-        let dives = self.plan_dives(merge_output.as_deref());
+        let mut dives = self.plan_dives(merge_output.as_deref());
+        if test.is_some() && !dives.is_empty() {
+            let selected = self.selected.and_then(|index| self.entries.get(index));
+            let video = selected.map(|entry| entry.video_path.clone());
+            dives = test_run(dives, video.as_deref()).into_iter().collect();
+            if dives.is_empty() {
+                self.log_lines
+                    .push("Error: the selected clip isn't synced yet, so there is nothing to test.".to_string());
+                return;
+            }
+        }
         if dives.is_empty() {
             self.log_lines
                 .push("Error: no clip is synced. Select one, open Sync preview and enter its dive time.".to_string());
@@ -1481,7 +1511,10 @@ impl App {
 
         let config = WorkerConfig {
             dives,
-            options: self.settings.options.clone(),
+            options: ProcessingOptions {
+                excerpt: test,
+                ..self.settings.options.clone()
+            },
         };
 
         self.cancel_flag = Arc::new(AtomicBool::new(false));

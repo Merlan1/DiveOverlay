@@ -132,6 +132,7 @@ mod tests {
                     units: UnitSystem::Imperial,
                 },
                 resolution: OutputResolution::Uhd4k,
+                excerpt: None,
             },
             graph_style: GraphStyle::Dot,
             column_map: "time=when".to_string(),

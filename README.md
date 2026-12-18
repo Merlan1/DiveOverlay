@@ -65,6 +65,8 @@ Your settings are kept for the next start; **Reset settings** brings back the de
 
 **Several dives at once:** add a whole day's CSVs and clips together. Each clip is assigned to the dive it was filmed on by comparing the camera's clock with the CSV's date and time columns (within 2 minutes; once a clip is synced, the difference between the two clocks is corrected for); change it in the clip table's **Dive** column if needed. Clips that match no dive, or several overlapping ones, are listed above the table for you to assign. Clips without a dive or a sync point are skipped, and the log says so. A CSV may hold several dives: they are told apart by dive number or start time and listed separately, and their combined videos are named after the dive number (`day_all_49.mp4`). It must contain the dives' samples (their profiles); one-line dive summaries are rejected.
 
+**Test export** renders a few seconds of the selected clip with the current settings, as `<output>_test.mp4`.
+
 If a clip can't be processed, the log says why and the run goes on with the next one. When clips are being combined, only that dive's video is left out.
 
 **Sync preview** (select a clip → *Sync preview*) walks the two steps in order:
@@ -189,6 +191,7 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--show-graph` | Small depth-profile graph (overlay mode only) |
 | `--graph-style so-far\|dot\|playhead` | `so-far` (default) draws the profile up to the current moment; `dot` and `playhead` show the whole dive from the start and mark the current position with a dot or a vertical line. Implies `--show-graph` |
 | `--interpolate` | Smoothly interpolates field values between samples (cubic spline) instead of carrying the last known reading forward |
+| `--test [SECONDS]`, `--test-start SECONDS` | Only render part of the first clip to check the settings, 10 seconds unless you say otherwise. Written as `<output>_test.mp4`, so the real output is never touched |
 | `--mode overlay\|subtitles` | See [Output modes](#output-modes) above |
 | `--auto-sync`, `--base-clip` | Automatic sync, see above |
 
