@@ -1,0 +1,9 @@
+*.mkv
+*.mp4
+__pycache__/
+*.pyc
+/target/
+/web/node_modules/
+/web/dist/
+/web/src/wasm/
+.idea/
