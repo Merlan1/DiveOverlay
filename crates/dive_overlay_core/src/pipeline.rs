@@ -754,10 +754,15 @@ fn spawn_decoder(
     scale_to: Option<(u32, u32)>,
     range: ColorRange,
     excerpt: Option<Excerpt>,
+    hw_accel: bool,
 ) -> Result<DecodeProcess, CoreError> {
     let fps_arg = format!("{fps}");
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-v", "error"]);
+    if hw_accel {
+        // Falls back to software by itself where there's no such hardware.
+        cmd.args(["-hwaccel", "auto"]);
+    }
     if let Some(excerpt) = excerpt {
         cmd.args(["-ss", &format!("{:.6}", excerpt.start_sec)]);
     }
@@ -1025,7 +1030,7 @@ pub fn process_clip(
     let range = ColorRange::from_full_range_flag(info.full_range);
     let excerpt = options.excerpt.map(|excerpt| excerpt.within(&info)).transpose()?;
 
-    let mut decoder = spawn_decoder(&job.video_path, info.fps, scale_to, range, excerpt)?;
+    let mut decoder = spawn_decoder(&job.video_path, info.fps, scale_to, range, excerpt, options.hw_accel)?;
     let mut encoder = spawn_encoder(
         &job.output_path,
         &job.video_path,
