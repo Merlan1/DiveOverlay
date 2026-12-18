@@ -4,7 +4,7 @@ What was added beyond the issues, what was decided along the way, and what still
 
 ## Added without an issue
 
-Each is a commit of its own. To drop one: `git revert <commit>`.
+Each is a commit of its own. The last two can be dropped with `git revert <commit>` (tried). Reverting the first conflicts with later changes next to it; delete the `app.add_dropped(std::env::args_os()...)` line and its comment in `main` of the GUI instead, and the sentence in the README.
 
 | Commit subject | What it does | Why | Worth knowing |
 |---|---|---|---|
