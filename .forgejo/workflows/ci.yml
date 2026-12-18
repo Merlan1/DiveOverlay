@@ -123,3 +123,87 @@ jobs:
         with:
           name: dive-overlay-linux-x86_64
           path: dist/
+
+  build-windows:
+    name: Release build (Windows)
+    # Cross-compiled, so that it needs no Windows runner. The gnu target links
+    # with Debian's MinGW and ends up depending on nothing but Windows itself.
+    if: forgejo.event_name != 'pull_request'
+    needs: [fmt, clippy, test]
+    runs-on: docker
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Install Node.js and MinGW
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs gcc-mingw-w64-x86-64
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - run: rustup target add x86_64-pc-windows-gnu
+      - name: Cache cargo
+        uses: https://data.forgejo.org/actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-windows-
+      - run: cargo build --release --workspace --locked --target x86_64-pc-windows-gnu
+      - name: Collect binaries
+        run: |
+          mkdir dist
+          cp target/x86_64-pc-windows-gnu/release/dive_overlay_cli.exe dist/
+          cp target/x86_64-pc-windows-gnu/release/dive_overlay_gui.exe dist/
+          cp README.md LICENSE dist/
+      - name: Check that no MinGW libraries are needed
+        run: |
+          for exe in dist/*.exe; do
+            x86_64-w64-mingw32-objdump -p "$exe" | grep 'DLL Name' > imports.txt
+            if grep -iE 'libgcc|libstdc|winpthread' imports.txt; then
+              echo "$exe needs a library that Windows doesn't have"
+              exit 1
+            fi
+          done
+      - uses: https://data.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: dive-overlay-windows-x86_64
+          path: dist/
+
+  release:
+    name: Release
+    # Creates the release on this Forgejo. The GUI's update check looks at the
+    # releases on GitHub, which everybody can reach, so a version is announced
+    # to users only once it's published there as well.
+    if: startsWith(forgejo.ref, 'refs/tags/v')
+    needs: [build, build-windows]
+    runs-on: docker
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Install Node.js and jq
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs jq
+      - uses: https://data.forgejo.org/actions/checkout@v4
+      - name: Check that the tag matches the version in Cargo.toml
+        env:
+          TAG: ${{ forgejo.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$TAG" != "v$version" ]; then
+            echo "The tag is $TAG, but Cargo.toml says $version"
+            exit 1
+          fi
+      - uses: https://data.forgejo.org/forgejo/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect release files
+        run: |
+          mkdir -p dist/release
+          cp artifacts/dive-overlay-windows-x86_64/*.exe dist/release/
+          # Artifacts don't keep the executable bit, the archive does.
+          chmod +x artifacts/dive-overlay-linux-x86_64/dive_overlay_*
+          tar -C artifacts -czf dist/release/dive-overlay-linux-x86_64.tar.gz dive-overlay-linux-x86_64
+      - uses: https://data.forgejo.org/actions/forgejo-release@v2
+        with:
+          direction: upload
+          release-dir: dist/release
+          release-notes: "Needs `ffmpeg` and `ffprobe` on the PATH, see the README."

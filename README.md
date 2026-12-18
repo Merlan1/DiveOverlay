@@ -28,6 +28,12 @@ cargo test --workspace
 
 Binaries land in `target/release/dive_overlay_cli(.exe)` and `target/release/dive_overlay_gui(.exe)`.
 
+### Releasing
+
+1. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, commit and merge to `main`.
+2. Tag that commit `v<version>` and push the tag. CI builds the Windows and Linux binaries and creates the release on Forgejo.
+3. Publish the same files as a release on GitHub. That's where the GUI looks for updates.
+
 ## Workspace layout
 
 - `crates/dive_overlay_core` — dive log import (CSV, UDDF, Subsurface), sample lookup, overlay drawing, ffprobe wrapper, ffmpeg pipeline, multi-clip/auto-sync
