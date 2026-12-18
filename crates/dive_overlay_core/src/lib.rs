@@ -10,6 +10,7 @@ pub mod merge;
 pub mod model;
 pub mod overlay;
 pub mod pipeline;
+pub mod settings;
 pub mod subtitle;
 pub mod sync;
 pub mod units;

@@ -10,9 +10,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.103"
 dive_overlay_core = { path = "../dive_overlay_core" }
-eframe = "0.35.0"
+eframe = { version = "0.35.0", features = ["persistence"] }
 egui = "0.35.0"
 egui_extras = { version = "0.35.0", features = ["image"] }
 rfd = "0.17.2"
+serde_json = "1.0.150"
 serde = { version = "1.0.228", features = ["derive"] }
 ureq = { version = "2.12.1", features = ["json"] }

@@ -10,18 +10,17 @@ use dive_overlay_core::batch::{
     FolderContents, LogEntry,
 };
 use dive_overlay_core::csv_data::{
-    format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds, parse_fields,
+    format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds,
 };
 use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::probe_video;
 use dive_overlay_core::import::LOG_EXTENSIONS;
-use dive_overlay_core::overlay::{
-    build_overlay_lines, draw_depth_graph, draw_overlay, GraphStyle, Look, OverlayCache, GRAPH_STYLES,
-};
+use dive_overlay_core::model::FIELDS;
+use dive_overlay_core::overlay::{build_overlay_lines, draw_depth_graph, draw_overlay, OverlayCache, GRAPH_STYLES};
 use dive_overlay_core::pipeline::{
-    extract_frame_at, Codec, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality, OUTPUT_RESOLUTIONS,
-    QUALITIES,
+    extract_frame_at, OutputMode, ProcessingOptions, CODECS, OUTPUT_RESOLUTIONS, PRESETS, QUALITIES,
 };
+use dive_overlay_core::settings::Settings;
 use dive_overlay_core::units::UNIT_SYSTEMS;
 use dive_overlay_core::RgbImage;
 
@@ -40,6 +39,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             let mut app = App::default();
+            app.restore_settings(cc.storage.and_then(|storage| storage.get_string(SETTINGS_KEY)));
             let (tx, rx) = std::sync::mpsc::channel();
             app.update_rx = Some(rx);
             update_check::spawn_check(tx, cc.egui_ctx.clone());
@@ -184,21 +184,8 @@ fn scrubbed_video_sync(current: f64, delta: f64, duration_sec: f64) -> f64 {
 
 struct App {
     logs: Vec<LogEntry>,
-    fields: String,
-    codec: String,
-    preset: String,
-    quality: Quality,
-    hw_accel: bool,
-    column_map: String,
-    resolution: OutputResolution,
-    show_graph: bool,
-    graph_style: GraphStyle,
-    interpolate: bool,
-    look: Look,
-    mode: OutputMode,
-    merge_enabled: bool,
+    settings: Settings,
     merge_output: String,
-    auto_sync: bool,
     entries: Vec<ClipEntry>,
     selected: Option<usize>,
     status: String,
@@ -221,21 +208,8 @@ impl Default for App {
     fn default() -> Self {
         Self {
             logs: Vec::new(),
-            fields: "time,depth,temp,pressure,hr".to_string(),
-            codec: "auto".to_string(),
-            preset: "veryfast".to_string(),
-            quality: Quality::default(),
-            hw_accel: true,
-            column_map: String::new(),
-            resolution: OutputResolution::Original,
-            show_graph: false,
-            graph_style: GraphStyle::default(),
-            interpolate: false,
-            look: Look::default(),
-            mode: OutputMode::Overlay,
-            merge_enabled: false,
+            settings: Settings::default(),
             merge_output: String::new(),
-            auto_sync: true,
             entries: Vec::new(),
             selected: None,
             status: "Ready".to_string(),
@@ -281,9 +255,24 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
+
+    /// Called now and then, and on closing.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(SETTINGS_KEY, self.settings.to_json().to_string());
+    }
 }
 
+const SETTINGS_KEY: &str = "settings";
+
 impl App {
+    /// Takes over the settings of the last session. Values from another
+    /// version that mean nothing here are left at their default.
+    fn restore_settings(&mut self, saved: Option<String>) {
+        if let Some(json) = saved.and_then(|text| serde_json::from_str(&text).ok()) {
+            self.settings = Settings::from_json(&json).0;
+        }
+    }
+
     fn poll_worker(&mut self, ctx: &egui::Context) {
         let mut done = None;
         if let Some(rx) = &self.worker_rx {
@@ -364,6 +353,17 @@ impl App {
                     self.add_folder(&folder);
                 }
             }
+            let button = ui.add_enabled(
+                self.settings != Settings::default(),
+                egui::Button::new("Reset settings"),
+            );
+            if button
+                .on_hover_text("Sets everything below back to how it was at first. Logs and clips stay.")
+                .clicked()
+            {
+                self.settings = Settings::default();
+                self.reload_logs();
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Dive logs:");
@@ -373,64 +373,83 @@ impl App {
                     self.add_logs(paths);
                 }
             }
-            ui.checkbox(&mut self.interpolate, "Interpolate between samples");
+            ui.checkbox(&mut self.settings.options.interpolate, "Interpolate between samples");
         });
         self.ui_log_list(ui);
-        ui.horizontal(|ui| {
-            ui.label("Fields (time,depth,temp,pressure,hr):");
-            ui.text_edit_singleline(&mut self.fields);
-            egui::ComboBox::from_id_salt("units")
-                .selected_text(self.look.units.label())
-                .show_ui(ui, |ui| {
-                    for units in UNIT_SYSTEMS {
-                        ui.selectable_value(&mut self.look.units, units, units.label());
-                    }
-                });
-        });
         ui.horizontal(|ui| {
             ui.label("Column mapping (e.g. time=TIME,depth=Depth):");
             // On leaving the field, not per keystroke: half a mapping would
             // make every log unreadable for a moment.
-            if ui.text_edit_singleline(&mut self.column_map).lost_focus() {
+            if ui.text_edit_singleline(&mut self.settings.column_map).lost_focus() {
                 self.reload_logs();
             }
+        });
+        let options = &mut self.settings.options;
+        ui.horizontal(|ui| {
+            ui.label("Show:");
+            for field in FIELDS {
+                let mut shown = options.fields.contains(&field);
+                if ui.checkbox(&mut shown, field.label()).changed() {
+                    options.fields = FIELDS
+                        .into_iter()
+                        .filter(|other| {
+                            if *other == field {
+                                shown
+                            } else {
+                                options.fields.contains(other)
+                            }
+                        })
+                        .collect();
+                }
+            }
+            egui::ComboBox::from_id_salt("units")
+                .selected_text(options.look.units.label())
+                .show_ui(ui, |ui| {
+                    for units in UNIT_SYSTEMS {
+                        ui.selectable_value(&mut options.look.units, units, units.label());
+                    }
+                });
         });
         ui.horizontal(|ui| {
             ui.label("Mode:");
             egui::ComboBox::from_id_salt("mode")
-                .selected_text(match self.mode {
+                .selected_text(match options.mode {
                     OutputMode::Overlay => "Overlay (burned-in)",
                     OutputMode::Subtitles => "Subtitles (toggle on/off)",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.mode, OutputMode::Overlay, "Overlay (burned-in)");
-                    ui.selectable_value(&mut self.mode, OutputMode::Subtitles, "Subtitles (toggle on/off)");
+                    ui.selectable_value(&mut options.mode, OutputMode::Overlay, "Overlay (burned-in)");
+                    ui.selectable_value(&mut options.mode, OutputMode::Subtitles, "Subtitles (toggle on/off)");
                 });
 
-            ui.add_enabled_ui(self.mode == OutputMode::Overlay, |ui| {
-                ui.checkbox(&mut self.show_graph, "Show depth profile");
+            ui.add_enabled_ui(options.mode == OutputMode::Overlay, |ui| {
+                let mut show_graph = options.graph.is_some();
+                if ui.checkbox(&mut show_graph, "Show depth profile").changed() {
+                    options.graph = show_graph.then_some(self.settings.graph_style);
+                }
             });
-            ui.add_enabled_ui(self.mode == OutputMode::Overlay && self.show_graph, |ui| {
+            ui.add_enabled_ui(options.mode == OutputMode::Overlay && options.graph.is_some(), |ui| {
                 egui::ComboBox::from_id_salt("graph_style_combo")
-                    .selected_text(self.graph_style.label())
+                    .selected_text(self.settings.graph_style.label())
                     .show_ui(ui, |ui| {
                         for style in GRAPH_STYLES {
-                            ui.selectable_value(&mut self.graph_style, style, style.label());
+                            ui.selectable_value(&mut self.settings.graph_style, style, style.label());
                         }
                     });
+                options.graph = options.graph.and(Some(self.settings.graph_style));
             });
         });
-        let subtitle_mode = self.mode == OutputMode::Subtitles;
+        let subtitle_mode = options.mode == OutputMode::Subtitles;
         ui.horizontal(|ui| {
             // Subtitle mode re-muxes losslessly, so there is nothing to
             // resize -- greyed out for the same reason as codec and preset.
             ui.add_enabled_ui(!subtitle_mode, |ui| {
                 ui.label("Resolution:");
                 egui::ComboBox::from_id_salt("resolution")
-                    .selected_text(self.resolution.label())
+                    .selected_text(options.resolution.label())
                     .show_ui(ui, |ui| {
                         for opt in OUTPUT_RESOLUTIONS {
-                            ui.selectable_value(&mut self.resolution, opt, opt.label());
+                            ui.selectable_value(&mut options.resolution, opt, opt.label());
                         }
                     });
             })
@@ -443,42 +462,31 @@ impl App {
             ui.add_enabled_ui(!subtitle_mode, |ui| {
                 ui.label("Codec:");
                 egui::ComboBox::from_id_salt("codec")
-                    .selected_text(self.codec.clone())
+                    .selected_text(options.codec.label())
                     .show_ui(ui, |ui| {
-                        for opt in ["auto", "avc1", "H264", "hevc", "mp4v", "XVID", "MJPG"] {
-                            ui.selectable_value(&mut self.codec, opt.to_string(), opt);
+                        for codec in CODECS {
+                            ui.selectable_value(&mut options.codec, codec, codec.label());
                         }
                     });
 
                 ui.label("Quality:");
-                let level = QUALITIES.iter().find(|(_, quality, _)| *quality == self.quality);
+                let level = QUALITIES.iter().find(|(_, quality, _)| *quality == options.quality);
                 egui::ComboBox::from_id_salt("quality")
-                    .selected_text(level.map_or(self.quality.name(), |(_, _, label)| label.to_string()))
+                    .selected_text(level.map_or(options.quality.name(), |(_, _, label)| label.to_string()))
                     .show_ui(ui, |ui| {
                         for (_, quality, label) in QUALITIES {
-                            ui.selectable_value(&mut self.quality, quality, label);
+                            ui.selectable_value(&mut options.quality, quality, label);
                         }
                     });
 
-                let hw_applies = Codec::parse(&self.codec).is_some_and(Codec::supports_preset);
+                let hw_applies = options.codec.supports_preset();
                 ui.add_enabled_ui(hw_applies, |ui| {
                     ui.label("Preset:");
                     egui::ComboBox::from_id_salt("preset")
-                        .selected_text(self.preset.clone())
+                        .selected_text(options.preset.as_str())
                         .show_ui(ui, |ui| {
-                            for opt in [
-                                "ultrafast",
-                                "superfast",
-                                "veryfast",
-                                "faster",
-                                "fast",
-                                "medium",
-                                "slow",
-                                "slower",
-                                "veryslow",
-                                "placebo",
-                            ] {
-                                ui.selectable_value(&mut self.preset, opt.to_string(), opt);
+                            for preset in PRESETS {
+                                ui.selectable_value(&mut options.preset, preset, preset.as_str());
                             }
                         });
                 });
@@ -486,9 +494,9 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!subtitle_mode, |ui| {
-                let hw_applies = Codec::parse(&self.codec).is_some_and(Codec::supports_preset);
+                let hw_applies = options.codec.supports_preset();
                 ui.add_enabled_ui(hw_applies, |ui| {
-                    ui.checkbox(&mut self.hw_accel, "Hardware acceleration (if available)");
+                    ui.checkbox(&mut options.hw_accel, "Hardware acceleration (if available)");
                 });
             });
         });
@@ -533,7 +541,7 @@ impl App {
     fn add_logs(&mut self, paths: Vec<PathBuf>) {
         for path in paths {
             if !self.logs.iter().any(|entry| entry.path == path) {
-                self.logs.extend(LogEntry::load(&path, &self.column_map));
+                self.logs.extend(LogEntry::load(&path, &self.settings.column_map));
             }
         }
         self.update_clips();
@@ -575,7 +583,7 @@ impl App {
         for entry in &mut self.logs {
             let dives = files
                 .entry(entry.path.clone())
-                .or_insert_with(|| LogEntry::load(&entry.path, &self.column_map));
+                .or_insert_with(|| LogEntry::load(&entry.path, &self.settings.column_map));
             // The only entry of its file takes whatever is in there now. With
             // several entries, dives that match none were removed by the user.
             if entry.label.is_none() {
@@ -631,7 +639,7 @@ impl App {
                 ..entry.placement
             })
             .collect();
-        place_clips(&spans, &mut placements, self.auto_sync);
+        place_clips(&spans, &mut placements, self.settings.auto_sync);
         for (entry, mut placement) in self.entries.iter_mut().zip(placements) {
             // Synced against this dive, so a log added later mustn't move it.
             placement.dive_fixed |= placement.is_synced_by_hand() && placement.dive.is_some();
@@ -706,8 +714,8 @@ impl App {
         ui.separator();
 
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.merge_enabled, "Combine each dive's clips into one video");
-            ui.add_enabled_ui(self.merge_enabled, |ui| {
+            ui.checkbox(&mut self.settings.merge, "Combine each dive's clips into one video");
+            ui.add_enabled_ui(self.settings.merge, |ui| {
                 ui.label("Output:");
                 ui.text_edit_singleline(&mut self.merge_output);
                 if ui.button("Save as").clicked() {
@@ -717,7 +725,7 @@ impl App {
                 }
             });
         });
-        if self.merge_enabled {
+        if self.settings.merge {
             ui.weak(
                 "Sorted by dive time, joined back-to-back with no filler for the gaps. Only the combined file is kept. With several dives, each gets its own file with the log's name appended.",
             );
@@ -725,14 +733,14 @@ impl App {
 
         if ui
             .checkbox(
-                &mut self.auto_sync,
+                &mut self.settings.auto_sync,
                 "Auto-sync the other clips from their recording times",
             )
             .changed()
         {
             self.update_clips();
         }
-        if self.auto_sync {
+        if self.settings.auto_sync {
             ui.weak("Sync one clip by hand (Sync preview); the others follow from how much later they started recording, also on other dives if the logs have a date and time. If a dive is off, sync one of its clips by hand too.");
         }
     }
@@ -1263,21 +1271,28 @@ impl App {
             .entries
             .get(idx)
             .ok_or_else(|| anyhow::anyhow!("Invalid clip index"))?;
-        let fields = parse_fields(&self.fields)?;
+        let options = &self.settings.options;
         let dive_sec = entry.preview_dive_sec();
         let (samples, times) = (&log.samples, &log.times);
 
         let mut frame = frame.clone();
-        let lines = build_overlay_lines(&fields, samples, times, dive_sec, self.interpolate, self.look.units);
+        let lines = build_overlay_lines(
+            &options.fields,
+            samples,
+            times,
+            dive_sec,
+            options.interpolate,
+            options.look.units,
+        );
         draw_overlay(&mut frame, &lines, &mut OverlayCache::new());
-        if self.show_graph {
+        if let Some(style) = options.graph {
             draw_depth_graph(
                 &mut frame,
                 samples,
                 times,
                 dive_sec,
-                self.graph_style,
-                &self.look,
+                style,
+                &options.look,
                 &mut OverlayCache::new(),
             );
         }
@@ -1373,14 +1388,12 @@ impl App {
             return;
         }
 
-        let fields = match parse_fields(&self.fields) {
-            Ok(f) => f,
-            Err(e) => {
-                self.log_lines.push(format!("Error: invalid field list: {e}"));
-                return;
-            }
-        };
-        if let Err(e) = parse_column_map(&self.column_map) {
+        if self.settings.options.fields.is_empty() {
+            self.log_lines
+                .push("Error: please choose at least one value to show.".to_string());
+            return;
+        }
+        if let Err(e) = parse_column_map(&self.settings.column_map) {
             self.log_lines.push(format!("Error: invalid column mapping: {e}"));
             return;
         }
@@ -1393,16 +1406,7 @@ impl App {
             }
         }
 
-        let codec = match Codec::parse(&self.codec) {
-            Some(c) => c,
-            None => {
-                self.log_lines.push(format!("Error: unknown codec: {}", self.codec));
-                return;
-            }
-        };
-        let preset = Preset::parse(&self.preset).unwrap_or_default();
-
-        let merge_output = if self.merge_enabled {
+        let merge_output = if self.settings.merge {
             let trimmed = self.merge_output.trim();
             if trimmed.is_empty() {
                 self.log_lines
@@ -1423,18 +1427,7 @@ impl App {
 
         let config = WorkerConfig {
             dives,
-            options: ProcessingOptions {
-                fields,
-                codec,
-                preset,
-                quality: self.quality,
-                hw_accel: self.hw_accel,
-                graph: self.show_graph.then_some(self.graph_style),
-                resolution: self.resolution,
-                mode: self.mode,
-                interpolate: self.interpolate,
-                look: self.look,
-            },
+            options: self.settings.options.clone(),
         };
 
         self.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1570,6 +1563,24 @@ mod tests {
         }
         app.update_clips();
         app
+    }
+
+    #[test]
+    fn settings_come_back_unless_they_are_unusable() {
+        let mut app = App::default();
+        app.settings.auto_sync = false;
+        app.settings.options.interpolate = true;
+        let saved = app.settings.to_json().to_string();
+
+        let mut next = App::default();
+        next.restore_settings(Some(saved));
+        assert_eq!(next.settings, app.settings);
+
+        for unusable in [None, Some("{broken".to_string()), Some("[]".to_string())] {
+            let mut app = App::default();
+            app.restore_settings(unusable);
+            assert_eq!(app.settings, Settings::default());
+        }
     }
 
     #[test]
@@ -1741,7 +1752,10 @@ mod tests {
 
         // Unreadable until the elapsed-time column is mapped.
         let mut app = App {
-            column_map: "time=nope".to_string(),
+            settings: Settings {
+                column_map: "time=nope".to_string(),
+                ..Settings::default()
+            },
             ..App::default()
         };
         app.add_clips(vec![synth_stamped(&dir, "a.mp4", "14:10:00")]);
@@ -1749,7 +1763,7 @@ mod tests {
         assert_eq!(names(&app), ["all.csv"]);
         assert!(app.logs[0].log.is_err());
 
-        app.column_map = "time=when".to_string();
+        app.settings.column_map = "time=when".to_string();
         app.reload_logs();
         assert_eq!(names(&app), ["all.csv, dive 7", "all.csv, dive 8", "all.csv, dive 9"]);
         assert_eq!(app.entries[0].placement.dive, Some(1));

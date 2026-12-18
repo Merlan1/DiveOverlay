@@ -40,6 +40,29 @@ impl Codec {
         }
     }
 
+    /// The name `parse` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Codec::Auto => "auto",
+            Codec::H264 => "h264",
+            Codec::H265 => "h265",
+            Codec::Mpeg4 => "mp4v",
+            Codec::Xvid => "xvid",
+            Codec::Mjpeg => "mjpg",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::Auto => "Automatic (H.264)",
+            Codec::H264 => "H.264",
+            Codec::H265 => "H.265 (HEVC)",
+            Codec::Mpeg4 => "MPEG-4",
+            Codec::Xvid => "Xvid",
+            Codec::Mjpeg => "Motion JPEG",
+        }
+    }
+
     /// With ffmpeg doing the encoding directly, there is no more need for the
     /// original's runtime codec-availability probing loop (`avc1` ->
     /// `H264` -> `mp4v` fallback) -- ffmpeg + libx264 is a fixed, known-good
@@ -62,6 +85,16 @@ impl Codec {
     }
 }
 
+/// Every codec, in menu order.
+pub const CODECS: [Codec; 6] = [
+    Codec::Auto,
+    Codec::H264,
+    Codec::H265,
+    Codec::Mpeg4,
+    Codec::Xvid,
+    Codec::Mjpeg,
+];
+
 /// x264/x265 speed-vs-compression presets, passed straight through as
 /// ffmpeg's `-preset` value. Faster presets trade off compression efficiency
 /// (larger output for the same quality) for encoding speed; slower ones do
@@ -81,24 +114,29 @@ pub enum Preset {
     Placebo,
 }
 
+/// Every preset, fastest first.
+pub const PRESETS: [Preset; 10] = [
+    Preset::UltraFast,
+    Preset::SuperFast,
+    Preset::VeryFast,
+    Preset::Faster,
+    Preset::Fast,
+    Preset::Medium,
+    Preset::Slow,
+    Preset::Slower,
+    Preset::VerySlow,
+    Preset::Placebo,
+];
+
 impl Preset {
     pub fn parse(s: &str) -> Option<Preset> {
-        match s.trim().to_lowercase().as_str() {
-            "ultrafast" => Some(Preset::UltraFast),
-            "superfast" => Some(Preset::SuperFast),
-            "veryfast" => Some(Preset::VeryFast),
-            "faster" => Some(Preset::Faster),
-            "fast" => Some(Preset::Fast),
-            "medium" => Some(Preset::Medium),
-            "slow" => Some(Preset::Slow),
-            "slower" => Some(Preset::Slower),
-            "veryslow" => Some(Preset::VerySlow),
-            "placebo" => Some(Preset::Placebo),
-            _ => None,
-        }
+        PRESETS
+            .into_iter()
+            .find(|preset| preset.as_str().eq_ignore_ascii_case(s.trim()))
     }
 
-    fn ffmpeg_name(self) -> &'static str {
+    /// The name `parse` and ffmpeg take.
+    pub fn as_str(self) -> &'static str {
         match self {
             Preset::UltraFast => "ultrafast",
             Preset::SuperFast => "superfast",
@@ -375,7 +413,7 @@ pub(crate) fn resolve_encoder(
     }
 
     let name = codec.ffmpeg_codec_name();
-    let preset_name = codec.supports_preset().then(|| preset.ffmpeg_name());
+    let preset_name = codec.supports_preset().then(|| preset.as_str());
     let mut extra_args = quality.software_args(codec);
     if let Some(preset) = preset_name {
         extra_args.extend(["-preset".to_string(), preset.to_string()]);
@@ -403,6 +441,14 @@ pub enum OutputMode {
 }
 
 impl OutputMode {
+    /// The name `parse` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutputMode::Overlay => "overlay",
+            OutputMode::Subtitles => "subtitles",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<OutputMode> {
         match s.trim().to_lowercase().as_str() {
             "overlay" => Some(OutputMode::Overlay),
@@ -531,7 +577,7 @@ fn round_to_even(value: f64) -> u32 {
     even.max(2)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessingOptions {
     pub fields: Vec<Field>,
     pub codec: Codec,
@@ -1587,7 +1633,7 @@ mod tests {
             "placebo",
         ];
         for name in names {
-            assert_eq!(Preset::parse(name).unwrap().ffmpeg_name(), name);
+            assert_eq!(Preset::parse(name).unwrap().as_str(), name);
         }
         assert_eq!(Preset::parse("bogus"), None);
     }
