@@ -227,16 +227,11 @@ fn datetime_column_indices(
     Ok((date_idx, clock_idx))
 }
 
-/// When the dive started by the dive computer's clock (local time), or `None`
-/// if the CSV doesn't say or says it in an unknown format. Meant for telling
-/// several dives apart, so not knowing is fine and never an error.
-pub fn dive_start_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>) -> Option<NaiveDateTime> {
-    let mut reader = csv_reader(bytes);
-    let headers = reader.headers().ok()?.iter().map(normalize_header).collect::<Vec<_>>();
-    let (date_idx, clock_idx) = datetime_column_indices(&headers, column_map).ok()?;
-    let record = reader.records().next()?.ok()?;
-    let cell = |idx: Option<usize>| record.get(idx?).map(|v| v.trim().trim_matches('"'));
-    let text = format!("{} {}", cell(date_idx)?, cell(clock_idx)?);
+/// A dive's wall-clock start from its date and time cells, or `None` if they
+/// are empty or in an unknown format. Meant for telling several dives apart,
+/// so not knowing is fine and never an error.
+fn parse_start((date, clock): &(String, String)) -> Option<NaiveDateTime> {
+    let text = format!("{date} {clock}");
     [
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
@@ -372,6 +367,17 @@ fn parse_elapsed_sec(value: &str, header: &str) -> Result<f64, CoreError> {
     })
 }
 
+/// One dive of a CSV, which may hold several.
+#[derive(Debug, Clone)]
+pub struct LoggedDive {
+    /// The `dive number` column, if there is one.
+    pub number: Option<String>,
+    /// By the dive computer's clock, so local time.
+    pub start: Option<NaiveDateTime>,
+    pub samples: Vec<DiveSample>,
+}
+
+/// Loads a CSV that holds a single dive.
 pub fn load_samples(csv_path: &Path, column_map: &HashMap<String, String>) -> Result<Vec<DiveSample>, CoreError> {
     load_samples_from_bytes(&fs::read(csv_path)?, column_map)
 }
@@ -382,12 +388,48 @@ pub fn load_samples_from_bytes(
     bytes: &[u8],
     column_map: &HashMap<String, String>,
 ) -> Result<Vec<DiveSample>, CoreError> {
+    let mut dives = load_dives_from_bytes(bytes, column_map)?;
+    // Mixing them would put one dive's readings on another's video.
+    if dives.len() > 1 {
+        return Err(CoreError::SeveralDives(dives.len()));
+    }
+    Ok(dives.remove(0).samples)
+}
+
+/// A dive while its rows are being collected.
+struct DiveRows {
+    number: String,
+    start: (String, String),
+    samples: Vec<DiveSample>,
+}
+
+impl DiveRows {
+    /// Whether a row belongs to this dive. Empty cells match anything, since
+    /// some exports fill in the dive's details on its first row only.
+    fn takes(&self, number: &str, start: &(String, String), elapsed_sec: f64, is_latest: bool) -> bool {
+        let same_number = number.is_empty() || number == self.number;
+        let same_start = (start.0.is_empty() && start.1.is_empty()) || *start == self.start;
+        // Some computers log the time of day per sample. That's still the
+        // same dive as long as the dive time doesn't start over.
+        let carries_on = is_latest && self.samples.last().is_some_and(|last| elapsed_sec >= last.elapsed_sec);
+        same_number && (same_start || carries_on)
+    }
+}
+
+/// Loads every dive in a CSV, in the order they appear, telling them apart by
+/// dive number and start time.
+pub fn load_dives_from_bytes(bytes: &[u8], column_map: &HashMap<String, String>) -> Result<Vec<LoggedDive>, CoreError> {
     let mut reader = csv_reader(bytes);
     let headers = reader.headers()?.iter().map(normalize_header).collect::<Vec<_>>();
     if headers.is_empty() {
         return Err(CoreError::NoHeader);
     }
 
+    let number_idx = headers.iter().position(|h| {
+        let header = h.to_lowercase();
+        ["dive number", "dive no", "dive no.", "dive #"].contains(&header.as_str())
+    });
+    let (date_idx, clock_idx) = datetime_column_indices(&headers, column_map).unwrap_or_default();
     let time_idx = resolve_from_map(column_map, &headers, "time")?
         .or_else(|| find_column_index(&headers, &ELAPSED_TIME_CANDIDATES));
     let depth_idx = resolve_from_map(column_map, &headers, "depth")?
@@ -410,7 +452,7 @@ pub fn load_samples_from_bytes(
     let time_idx = time_idx.ok_or(CoreError::MissingTimeColumn)?;
     let depth_idx = depth_idx.ok_or(CoreError::MissingDepthColumn)?;
 
-    let mut samples = Vec::new();
+    let mut dives: Vec<DiveRows> = Vec::new();
     for result in reader.records() {
         let record = result?;
         let time_raw = record.get(time_idx).unwrap_or("").trim().trim_matches('"');
@@ -419,20 +461,50 @@ pub fn load_samples_from_bytes(
         }
 
         let elapsed_sec = parse_elapsed_sec(time_raw, &headers[time_idx])?;
-        samples.push(DiveSample {
+        let sample = DiveSample {
             elapsed_sec,
             depth_m: parse_optional_float(record.get(depth_idx)),
             temp_c: temp_idx.and_then(|i| parse_optional_float(record.get(i))),
             pressure_bar: pressure_idx.and_then(|i| parse_optional_float(record.get(i))),
             heart_rate: hr_idx.and_then(|i| parse_optional_float(record.get(i))),
-        });
+        };
+
+        let cell = |idx: Option<usize>| {
+            let text = idx.and_then(|i| record.get(i)).unwrap_or("");
+            text.trim().trim_matches('"').to_string()
+        };
+        let number = cell(number_idx);
+        let start = (cell(date_idx), cell(clock_idx));
+        let latest = dives.len().wrapping_sub(1);
+        // From the back, as rows nearly always continue the latest dive.
+        let home = dives
+            .iter()
+            .enumerate()
+            .rposition(|(i, dive)| dive.takes(&number, &start, elapsed_sec, i == latest));
+        match home {
+            Some(i) => dives[i].samples.push(sample),
+            None => dives.push(DiveRows {
+                number,
+                start,
+                samples: vec![sample],
+            }),
+        }
     }
 
-    samples.sort_by(|a, b| a.elapsed_sec.total_cmp(&b.elapsed_sec));
-    if samples.is_empty() {
+    if dives.is_empty() {
         return Err(CoreError::NoSamples);
     }
-    Ok(samples)
+    Ok(dives
+        .into_iter()
+        .map(|mut dive| {
+            dive.samples.sort_by(|a, b| a.elapsed_sec.total_cmp(&b.elapsed_sec));
+            LoggedDive {
+                start: parse_start(&dive.start),
+                number: Some(dive.number).filter(|number| !number.is_empty()),
+                samples: dive.samples,
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -441,7 +513,10 @@ mod tests {
 
     #[test]
     fn dive_start_is_read_from_the_clock_columns_not_the_elapsed_one() {
-        let start = |csv: &str| dive_start_from_bytes(csv.as_bytes(), &HashMap::new()).map(|t| t.to_string());
+        let start = |csv: &str| {
+            let dives = load_dives_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap();
+            dives[0].start.map(|t| t.to_string())
+        };
         assert_eq!(
             start("date,time,sample time (min),depth\n2026-09-06,12:37:01,0:02,1.6\n").as_deref(),
             Some("2026-09-06 12:37:01")
@@ -470,8 +545,8 @@ mod tests {
             assert_eq!(read_csv_headers(&path).unwrap().len(), 5, "{name}");
             let first = read_first_row_columns(&path, &["time"]).unwrap().unwrap();
             assert_eq!(first, ["12:37:01"], "{name}");
-            let start = dive_start_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap();
-            assert_eq!(start.to_string(), "2026-09-06 12:37:01", "{name}");
+            let dives = load_dives_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap();
+            assert_eq!(dives[0].start.unwrap().to_string(), "2026-09-06 12:37:01", "{name}");
         }
     }
 
@@ -481,6 +556,48 @@ mod tests {
         let samples = load_samples_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap();
         let read: Vec<_> = samples.iter().map(|s| (s.elapsed_sec, s.depth_m)).collect();
         assert_eq!(read, [(30.0, Some(1.5)), (60.0, Some(2.5))]);
+    }
+
+    /// Each dive's number and elapsed seconds.
+    fn split(csv: &str) -> Vec<(Option<String>, Vec<f64>)> {
+        let dives = load_dives_from_bytes(csv.as_bytes(), &HashMap::new()).unwrap();
+        dives
+            .into_iter()
+            .map(|d| (d.number, d.samples.iter().map(|s| s.elapsed_sec).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn several_dives_are_split_by_number_or_start() {
+        let by_number = "dive number,sample time,depth\n7,0:02,1\n7,0:04,2\n8,0:02,3\n8,0:04,4\n";
+        let both = vec![2.0, 4.0];
+        assert_eq!(
+            split(by_number),
+            [
+                (Some("7".to_string()), both.clone()),
+                (Some("8".to_string()), both.clone())
+            ]
+        );
+
+        let by_start = "date,time,sample time,depth\n2026-09-06,12:00,0:02,1\n2026-09-06,12:00,0:04,2\n\
+                        2026-09-06,15:00,0:02,3\n2026-09-06,15:00,0:04,4\n";
+        assert_eq!(split(by_start), [(None, both.clone()), (None, both.clone())]);
+
+        // Sorted by dive time instead of by dive.
+        let mixed = "dive number,sample time,depth\n7,0:02,1\n8,0:02,3\n7,0:04,2\n8,0:04,4\n";
+        assert_eq!(split(mixed), split(by_number));
+        // Details on the first row only.
+        let sparse = "dive number,sample time,depth\n7,0:02,1\n,0:04,2\n8,0:02,3\n,0:04,4\n";
+        assert_eq!(split(sparse), split(by_number));
+
+        let err = load_samples_from_bytes(by_number.as_bytes(), &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("2 dives"), "{err}");
+    }
+
+    #[test]
+    fn a_time_of_day_per_sample_is_still_one_dive() {
+        let csv = "date,time,sample time,depth\n2026-09-06,12:00:02,0:02,1\n2026-09-06,12:00:04,0:04,2\n";
+        assert_eq!(split(csv), [(None, vec![2.0, 4.0])]);
     }
 
     fn dive_csv_path() -> std::path::PathBuf {

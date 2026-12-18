@@ -63,20 +63,47 @@ impl ClipEntry {
     }
 }
 
-/// One dive log the user added. A log that can't be read stays in the list
-/// with the reason, rather than disappearing.
+/// One dive of a log file the user added. A log that can't be read stays in
+/// the list with the reason, rather than disappearing.
 struct LogEntry {
     path: PathBuf,
+    /// Which of the file's dives this is, if it has several.
+    label: Option<String>,
     log: Result<Arc<DiveLog>, String>,
 }
 
 impl LogEntry {
-    fn load(path: PathBuf, column_map: &str) -> Self {
-        let log = parse_column_map(column_map)
-            .and_then(|map| DiveLog::from_bytes(&std::fs::read(&path)?, &map))
-            .map(Arc::new)
-            .map_err(|e| e.to_string());
-        Self { path, log }
+    /// One entry per dive in the file, or a single one with the error.
+    fn load(path: &Path, column_map: &str) -> Vec<Self> {
+        let logs = parse_column_map(column_map).and_then(|map| DiveLog::load_all(&std::fs::read(path)?, &map));
+        let entry = |label, log| Self {
+            path: path.to_path_buf(),
+            label,
+            log,
+        };
+        match logs {
+            Ok(logs) => logs
+                .into_iter()
+                .map(|log| entry(log.label.clone(), Ok(Arc::new(log))))
+                .collect(),
+            Err(e) => vec![entry(None, Err(e.to_string()))],
+        }
+    }
+
+    fn name(&self) -> String {
+        match &self.label {
+            Some(label) => format!("{}, dive {label}", file_label(&self.path)),
+            None => file_label(&self.path),
+        }
+    }
+
+    /// What to append to file names made from this dive.
+    fn file_suffix(&self) -> String {
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        match &self.label {
+            Some(label) => format!("{stem}_{label}"),
+            None => stem.to_string(),
+        }
     }
 
     fn span(&self) -> Option<DiveSpan> {
@@ -91,13 +118,13 @@ fn file_label(path: &Path) -> String {
 }
 
 /// Where one dive's combined video goes. With several dives the one path the
-/// user picked gets each log's name appended, numbered if two logs share it.
-fn merge_output_for(chosen: &Path, log_path: &Path, taken: &[PathBuf], several: bool) -> PathBuf {
+/// user picked gets each dive's name appended, numbered if two share it.
+fn merge_output_for(chosen: &Path, suffix: &str, taken: &[PathBuf], several: bool) -> PathBuf {
     if !several {
         return chosen.to_path_buf();
     }
-    let stem = |path: &Path| path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-    let base = format!("{}_{}", stem(chosen), stem(log_path));
+    let stem = chosen.file_stem().unwrap_or_default().to_string_lossy();
+    let base = format!("{stem}_{suffix}");
     let mut candidate = chosen.with_file_name(format!("{base}.mp4"));
     let mut number = 2;
     while taken.contains(&candidate) {
@@ -509,7 +536,7 @@ impl App {
                         if ui.small_button("Remove").clicked() {
                             remove = Some(i);
                         }
-                        ui.strong(file_label(&entry.path));
+                        ui.strong(entry.name());
                         match &entry.log {
                             Ok(log) => {
                                 let length = format_duration(log.end_sec());
@@ -530,17 +557,39 @@ impl App {
     fn add_logs(&mut self, paths: Vec<PathBuf>) {
         for path in paths {
             if !self.logs.iter().any(|entry| entry.path == path) {
-                self.logs.push(LogEntry::load(path, &self.column_map));
+                self.logs.extend(LogEntry::load(&path, &self.column_map));
             }
         }
         self.update_clips();
     }
 
     /// Re-reads every log, picking up a changed column mapping or file.
+    /// Entries stay where they are, since clips refer to them by index.
     fn reload_logs(&mut self) {
+        let mut files: HashMap<PathBuf, Vec<LogEntry>> = HashMap::new();
+        let mut added = Vec::new();
         for entry in &mut self.logs {
-            *entry = LogEntry::load(entry.path.clone(), &self.column_map);
+            let dives = files
+                .entry(entry.path.clone())
+                .or_insert_with(|| LogEntry::load(&entry.path, &self.column_map));
+            // The only entry of its file takes whatever is in there now. With
+            // several entries, dives that match none were removed by the user.
+            if entry.label.is_none() {
+                *entry = dives.remove(0);
+                added.append(dives);
+                continue;
+            }
+            match dives.iter().position(|dive| dive.label == entry.label) {
+                Some(i) => *entry = dives.swap_remove(i),
+                None => {
+                    let unreadable = dives.first().and_then(|dive| dive.log.as_ref().err());
+                    entry.log = Err(unreadable
+                        .cloned()
+                        .unwrap_or_else(|| "The file no longer contains this dive.".to_string()));
+                }
+            }
         }
+        self.logs.extend(added);
         self.update_clips();
     }
 
@@ -784,7 +833,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.log.is_ok())
-            .map(|(i, entry)| (i, file_label(&entry.path)))
+            .map(|(i, entry)| (i, entry.name()))
             .collect();
         let mut chosen_dive: Option<(usize, Option<usize>)> = None;
         let selected = self.selected;
@@ -1392,10 +1441,10 @@ impl App {
         }
 
         let mut dives = Vec::new();
-        let mut log_paths = Vec::new();
+        let mut suffixes = Vec::new();
         for (index, log_entry) in self.logs.iter().enumerate() {
             let Ok(log) = &log_entry.log else { continue };
-            let log_name = file_label(&log_entry.path);
+            let log_name = log_entry.name();
             let mut jobs = Vec::new();
             for entry in self.entries.iter().filter(|e| e.placement.dive == Some(index)) {
                 let Some(sync) = entry.placement.sync else { continue };
@@ -1422,7 +1471,7 @@ impl App {
                 });
             }
             if !jobs.is_empty() {
-                log_paths.push(log_entry.path.clone());
+                suffixes.push(log_entry.file_suffix());
                 dives.push(DiveRun {
                     name: log_name,
                     log: log.clone(),
@@ -1435,8 +1484,8 @@ impl App {
         // Only now is it known whether the combined files need telling apart.
         if let Some(chosen) = merge_output {
             let mut taken = Vec::new();
-            for log_path in &log_paths {
-                taken.push(merge_output_for(chosen, log_path, &taken, log_paths.len() > 1));
+            for suffix in &suffixes {
+                taken.push(merge_output_for(chosen, suffix, &taken, suffixes.len() > 1));
             }
             for (dive, path) in dives.iter_mut().zip(taken) {
                 dive.merge_output = Some(path);
@@ -1458,24 +1507,45 @@ fn run_worker(
     // Probed up front, so the bar covers the whole run and not each dive.
     let mut progress = RunProgress::default();
     for job in dives.iter().flat_map(|dive| &dive.jobs) {
-        let info = probe_video(&job.video_path).map_err(|e| e.to_string())?;
-        let frames = info.estimated_frames.unwrap_or(0).max(1);
+        // A clip that can't be read is reported when its turn comes.
+        let info = probe_video(&job.video_path).ok();
+        let frames = info.and_then(|info| info.estimated_frames).unwrap_or(0).max(1);
         progress.clip_frames.insert(job.video_path.clone(), frames);
         progress.total_frames += frames;
     }
 
-    let several = dives.len() > 1;
+    // A run can take hours, so one broken file mustn't cost the rest of it.
+    let mut failed = Vec::new();
+    let total = dives.len();
+    let several = total > 1;
     for dive in &mut dives {
         if several {
             let _ = tx.send(WorkerEvent::Log(format!("Dive {}:", dive.name)));
         }
         // Combining the previous dive left its own label behind.
         let _ = tx.send(WorkerEvent::Status("Processing...".to_string()));
-        if !run_dive(dive, &options, &mut progress, cancel_flag, tx, ctx)? {
-            return Ok(false);
+        let dive_frames: u64 = dive.jobs.iter().map(|job| progress.clip_frames[&job.video_path]).sum();
+        let frames_after = progress.done_frames + dive_frames;
+        match run_dive(dive, &options, &mut progress, cancel_flag, tx, ctx) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) if several => {
+                let _ = tx.send(WorkerEvent::Log(format!("Error: {e}")));
+                failed.push(dive.name.clone());
+            }
+            Err(e) => return Err(e),
         }
+        progress.done_frames = frames_after;
     }
-    Ok(true)
+    if failed.is_empty() {
+        Ok(true)
+    } else {
+        Err(format!(
+            "{} of {total} dives had errors, see above: {}",
+            failed.len(),
+            failed.join("; ")
+        ))
+    }
 }
 
 /// Frame counts across the whole run, for one continuous progress bar.
@@ -1487,7 +1557,8 @@ struct RunProgress {
 }
 
 /// Processes one dive's clips and combines them if asked to. `Ok(false)`
-/// means cancelled.
+/// means cancelled. A clip that fails doesn't stop the dive's others, unless
+/// they were to be combined: that video would have a hole in it.
 fn run_dive(
     dive: &mut DiveRun,
     options: &ProcessingOptions,
@@ -1519,6 +1590,7 @@ fn run_dive(
 
     let total = jobs.len();
     let total_frames_all = progress.total_frames;
+    let mut failed = Vec::new();
 
     for (idx, job) in jobs.iter().enumerate() {
         let _ = tx.send(WorkerEvent::Log(format!(
@@ -1544,7 +1616,7 @@ fn run_dive(
         let tx_encoder = tx.clone();
         let mut last_instant = std::time::Instant::now();
         let mut last_done: u64 = 0;
-        let completed = process_clip(
+        let result = process_clip(
             job,
             &log.samples,
             &log.times,
@@ -1575,8 +1647,20 @@ fn run_dive(
             move |info: &EncoderInfo| {
                 let _ = tx_encoder.send(WorkerEvent::Encoder(info.describe()));
             },
-        )
-        .map_err(|e| format!("{e}{}", parts_note(plan.as_ref())))?;
+        );
+        let completed = match result {
+            Ok(completed) => completed,
+            Err(e) => {
+                let name = file_label(&job.video_path);
+                if plan.is_some() || total == 1 {
+                    return Err(format!("{name}: {e}{}", parts_note(plan.as_ref())));
+                }
+                let _ = tx.send(WorkerEvent::Log(format!("Error: {name}: {e}")));
+                failed.push(name);
+                progress.done_frames += clip_total;
+                continue;
+            }
+        };
 
         if !completed {
             let _ = tx.send(WorkerEvent::Log(format!(
@@ -1643,7 +1727,15 @@ fn run_dive(
         let _ = tx.send(WorkerEvent::Log(format!("Done: {}", merge_output.display())));
     }
 
-    Ok(true)
+    if failed.is_empty() {
+        Ok(true)
+    } else {
+        Err(format!(
+            "{} of {total} clips failed: {}",
+            failed.len(),
+            failed.join(", ")
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1853,6 +1945,108 @@ mod tests {
         assert!(!first.contains("Dive time: 10:00"), "{first}");
         assert!(srt("day_TG2.srt").contains("Dive time: 10:00\nDepth: 5.0 m"));
         assert!(dir.join("day_TG1.mp4").exists() && dir.join("day_TG2.mp4").exists());
+    }
+
+    #[test]
+    fn a_csv_with_several_dives_becomes_several_entries() {
+        let dir = make_test_dir("combined_csv");
+        let path = dir.join("all.csv");
+        let mut csv = "dive number,date,time,when,sample depth (m)\n".to_string();
+        for (number, start) in [(7, "10:00:00"), (8, "14:00:00"), (9, "17:00:00")] {
+            csv += &format!("{number},2026-09-06,{start},0:00,1\n{number},2026-09-06,{start},60:00,{number}\n");
+        }
+        std::fs::write(&path, csv).unwrap();
+        let names = |app: &App| app.logs.iter().map(LogEntry::name).collect::<Vec<_>>();
+
+        // Unreadable until the elapsed-time column is mapped.
+        let mut app = App {
+            column_map: "time=nope".to_string(),
+            ..App::default()
+        };
+        app.add_clips(vec![synth_stamped(&dir, "a.mp4", "14:10:00")]);
+        app.add_logs(vec![path.clone()]);
+        assert_eq!(names(&app), ["all.csv"]);
+        assert!(app.logs[0].log.is_err());
+
+        app.column_map = "time=when".to_string();
+        app.reload_logs();
+        assert_eq!(names(&app), ["all.csv, dive 7", "all.csv, dive 8", "all.csv, dive 9"]);
+        assert_eq!(app.entries[0].placement.dive, Some(1));
+
+        // A removed dive stays removed, and the others stay put.
+        app.remove_log(0);
+        app.reload_logs();
+        assert_eq!(names(&app), ["all.csv, dive 8", "all.csv, dive 9"]);
+        assert_eq!(app.entries[0].placement.dive, Some(0));
+        assert_eq!(app.logs[0].log.as_ref().unwrap().samples[1].depth_m, Some(8.0));
+
+        app.entries[0].csv_sync_mmss = "10:00".to_string();
+        app.choose_dive(0, Some(1));
+        app.entries[0].csv_sync_mmss = "10:00".to_string();
+        app.update_clips();
+        app.entries.push(app.entries[0].clone());
+        app.entries[1].placement.dive = Some(0);
+        let dives = app.plan_dives(Some(&dir.join("day.mp4")));
+        let outputs: Vec<_> = dives
+            .iter()
+            .map(|d| file_label(d.merge_output.as_ref().unwrap()))
+            .collect();
+        assert_eq!(outputs, ["day_all_8.mp4", "day_all_9.mp4"]);
+    }
+
+    #[test]
+    fn a_broken_clip_does_not_stop_the_rest() {
+        let dir = make_test_dir("broken_clip");
+        let logs = vec![
+            write_dive(&dir, "TG1.csv", "10:00:00"),
+            write_dive(&dir, "TG2.csv", "14:00:00"),
+        ];
+        let broken = dir.join("broken.mp4");
+        std::fs::write(&broken, "not a video").unwrap();
+        let good = synth_clip(&dir, "good.mp4", 1, 10);
+        let other = synth_clip(&dir, "other.mp4", 1, 10);
+
+        let run = |merge: Option<&Path>| {
+            let mut app = App::default();
+            app.add_logs(logs.clone());
+            app.add_clips(vec![broken.clone(), good.clone(), other.clone()]);
+            for entry in &mut app.entries {
+                entry.placement.dive = Some(if entry.video_path == other { 1 } else { 0 });
+                entry.placement.dive_fixed = true;
+                entry.csv_sync_mmss = if entry.video_path == good { "2:00" } else { "1:00" }.to_string();
+            }
+            app.update_clips();
+            let config = WorkerConfig {
+                dives: app.plan_dives(merge),
+                options: options(vec![Field::Depth]),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = run_worker(
+                config,
+                &Arc::new(AtomicBool::new(false)),
+                &tx,
+                &egui::Context::default(),
+            );
+            let events: Vec<WorkerEvent> = rx.try_iter().collect();
+            let last = events.iter().rev().find_map(|e| match e {
+                WorkerEvent::Progress(p) => Some(*p),
+                _ => None,
+            });
+            (result.unwrap_err(), last)
+        };
+
+        let (error, last_progress) = run(None);
+        assert!(
+            error.contains("1 of 2 dives had errors") && error.contains("TG1.csv"),
+            "{error}"
+        );
+        assert!(dir.join("good_overlay.mp4").exists() && dir.join("other_overlay.mp4").exists());
+        assert_eq!(last_progress, Some(100.0));
+
+        // Combined, a dive with a missing clip is left out, but only that one.
+        run(Some(&dir.join("day.mp4")));
+        assert!(!dir.join("day_TG1.mp4").exists());
+        assert!(dir.join("day_TG2.mp4").exists());
     }
 
     #[test]

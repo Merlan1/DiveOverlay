@@ -31,7 +31,7 @@ Binaries land in `target/release/dive_overlay_cli(.exe)` and `target/release/div
 
 ## CSV format
 
-Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Columns may be separated by commas, semicolons or tabs, and decimals may use a point or a comma. Elapsed time is `mm:ss` or `hh:mm:ss`; a plain number counts as minutes if the header contains `(min)`, otherwise as seconds. Use `--column-map` to override auto-detection.
+Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Columns may be separated by commas, semicolons or tabs, and decimals may use a point or a comma. Elapsed time is `mm:ss` or `hh:mm:ss`; a plain number counts as minutes if the header contains `(min)`, otherwise as seconds. The CLI takes one dive per CSV; the GUI also reads files with several. Use `--column-map` to override auto-detection.
 
 ## Usage
 
@@ -45,7 +45,9 @@ Add your dive logs and clips, set fields, choose a mode and codec/preset/hardwar
 
 ![The main window with three dive logs and 22 clips: one clip is synced by hand, the others are placed automatically](screenshots/gui.png)
 
-**Several dives at once:** add a whole day's CSVs and clips together. Each clip is assigned to the dive it was filmed on by comparing the camera's clock with the CSV's date and time columns (within 2 minutes; once a clip is synced, the difference between the two clocks is corrected for); change it in the clip table's **Dive** column if needed. Clips that match no dive or aren't synced are skipped, and the log says so. Each CSV must contain the dive's samples (its profile); one-line dive summaries are rejected.
+**Several dives at once:** add a whole day's CSVs and clips together. Each clip is assigned to the dive it was filmed on by comparing the camera's clock with the CSV's date and time columns (within 2 minutes; once a clip is synced, the difference between the two clocks is corrected for); change it in the clip table's **Dive** column if needed. Clips that match no dive or aren't synced are skipped, and the log says so. A CSV may hold several dives: they are told apart by dive number or start time and listed separately, and their combined videos are named after the dive number (`day_all_49.mp4`). It must contain the dives' samples (their profiles); one-line dive summaries are rejected.
+
+If a clip can't be processed, the log says why and the run goes on with the next one. When clips are being combined, only that dive's video is left out.
 
 **Sync preview** (select a clip → *Sync preview*) walks the two steps in order:
 

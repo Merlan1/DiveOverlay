@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use crate::clip_clock::RecordingStart;
-use crate::csv_data::{dive_start_from_bytes, load_samples_from_bytes};
+use crate::csv_data::load_dives_from_bytes;
 use crate::error::CoreError;
 use crate::model::DiveSample;
 
@@ -17,9 +17,13 @@ use crate::model::DiveSample;
 /// reaching into the next dive.
 const CLOCK_TOLERANCE_SEC: f64 = 120.0;
 
-/// One dive's samples.
+/// One dive's samples. A CSV may hold several.
 #[derive(Debug, Clone)]
 pub struct DiveLog {
+    /// Tells this dive from the others in its CSV: the dive number, else the
+    /// start time or position. `None` if it's the only one. Safe to use in a
+    /// file name.
+    pub label: Option<String>,
     pub samples: Vec<DiveSample>,
     /// Each sample's `elapsed_sec`, for lookups.
     pub times: Vec<f64>,
@@ -29,21 +33,42 @@ pub struct DiveLog {
 }
 
 impl DiveLog {
-    pub fn from_bytes(csv: &[u8], column_map: &HashMap<String, String>) -> Result<Self, CoreError> {
-        let samples = load_samples_from_bytes(csv, column_map)?;
+    /// Loads every dive in a CSV; never returns an empty list.
+    pub fn load_all(csv: &[u8], column_map: &HashMap<String, String>) -> Result<Vec<Self>, CoreError> {
+        let mut dives = load_dives_from_bytes(csv, column_map)?;
         // Dive logs also export one-line-per-dive summaries, whose `time` and
         // `maxdepth` columns pass for a single sample at, say, 13:50:12.
-        if samples.len() < 2 {
+        dives.retain(|dive| dive.samples.len() >= 2);
+        if dives.is_empty() {
             return Err(CoreError::Other(
-                "It has only one sample, so it looks like a dive summary. Export the dive's samples (its profile) instead."
+                "It has only one sample per dive, so it looks like a dive summary. Export the dives' samples (their profiles) instead."
                     .to_string(),
             ));
         }
-        Ok(Self {
-            times: samples.iter().map(|s| s.elapsed_sec).collect(),
-            samples,
-            start_local_sec: dive_start_from_bytes(csv, column_map).map(|t| t.and_utc().timestamp() as f64),
-        })
+        let several = dives.len() > 1;
+        let mut logs: Vec<Self> = Vec::with_capacity(dives.len());
+        for (i, dive) in dives.into_iter().enumerate() {
+            let label = several.then(|| {
+                let name = dive
+                    .number
+                    .or_else(|| dive.start.map(|start| start.format("%Y-%m-%d %H-%M").to_string()))
+                    .unwrap_or_else(|| format!("#{}", i + 1));
+                let safe = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
+                // Numbering can start over, for example with a new computer.
+                if logs.iter().any(|log| log.label.as_ref() == Some(&safe)) {
+                    format!("{safe} #{}", i + 1)
+                } else {
+                    safe
+                }
+            });
+            logs.push(Self {
+                label,
+                times: dive.samples.iter().map(|s| s.elapsed_sec).collect(),
+                samples: dive.samples,
+                start_local_sec: dive.start.map(|t| t.and_utc().timestamp() as f64),
+            });
+        }
+        Ok(logs)
     }
 
     /// Dive-elapsed time of the last sample.
@@ -385,7 +410,27 @@ mod tests {
     #[test]
     fn dive_summaries_are_rejected_with_an_explanation() {
         let summary = b"dive number,date,time,duration [min],maxdepth [m]\n49,2026-09-06,13:50:12,13:44,8.3\n";
-        let err = DiveLog::from_bytes(summary, &HashMap::new()).unwrap_err();
+        let err = DiveLog::load_all(summary, &HashMap::new()).unwrap_err();
         assert!(err.to_string().contains("dive summary"), "{err}");
+        let two = b"dive number,date,time,maxdepth [m]\n49,2026-09-06,13:50:12,8.3\n50,2026-09-06,15:11:06,9\n";
+        let err = DiveLog::load_all(two, &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("dive summary"), "{err}");
+    }
+
+    #[test]
+    fn dives_of_one_file_get_distinct_labels() {
+        let labels = |csv: &str| -> Vec<Option<String>> {
+            let logs = DiveLog::load_all(csv.as_bytes(), &HashMap::new()).unwrap();
+            logs.into_iter().map(|log| log.label).collect()
+        };
+        assert_eq!(labels("dive number,sample time,depth\n7,0:02,1\n7,0:04,2\n"), [None]);
+        assert_eq!(
+            labels("dive number,sample time,depth\n1/a,0:02,1\n1/a,0:04,2\n8,0:02,3\n8,0:04,4\n"),
+            [Some("1-a".to_string()), Some("8".to_string())]
+        );
+        assert_eq!(
+            labels("date,time,sample time,depth\n2026-09-06,12:00,0:02,1\n2026-09-06,12:00,0:04,2\n2026-09-06,15:00,0:02,1\n2026-09-06,15:00,0:04,2\n"),
+            [Some("2026-09-06 12-00".to_string()), Some("2026-09-06 15-00".to_string())]
+        );
     }
 }
