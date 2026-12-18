@@ -5,7 +5,7 @@
 //! size, rate and count, because the two have to line up in the editor.
 
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ use crate::pipeline::{
     ensure_output_differs_from_input, ffmpeg_failure, finish_stderr, spawn_stderr_capture, write_frame, EncoderInfo,
     Excerpt, ProcessingOptions,
 };
+use crate::tools::command;
 
 /// A grey level and an alpha value for every pixel. The overlay has no other
 /// colors, and frames this way are half the size of RGBA ones.
@@ -67,7 +68,7 @@ fn spawn_encoder(
     if let Some(parent) = job.output_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = command("ffmpeg");
     cmd.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "ya8"])
         .args(["-s", &format!("{width}x{height}"), "-r", &info.fps.to_string()])
         .args(["-i", "pipe:0"]);
@@ -213,6 +214,7 @@ mod tests {
     use crate::overlay::GraphStyle;
     use crate::pipeline::{process_clip, OutputMode};
     use image::{Rgba, RgbaImage};
+    use std::process::Command;
 
     #[test]
     fn overlapping_tiles_are_blended() {

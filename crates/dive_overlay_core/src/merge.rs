@@ -32,6 +32,7 @@ use crate::pipeline::{
     ProcessingOptions,
 };
 use crate::subtitle::{concat_srt, SrtPart};
+use crate::tools::command;
 
 /// Sorts clips into the order they happened during the dive. Frontends
 /// accept clips in whatever order the user listed them, which is not
@@ -277,7 +278,7 @@ fn concat_copy(
     stop_flag: &Arc<AtomicBool>,
     progress: &mut dyn FnMut(f64, f64),
 ) -> Result<bool, CoreError> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = command("ffmpeg");
     cmd.args(["-y", "-nostdin", "-v", "error", "-f", "concat", "-safe", "0", "-i"])
         .arg(list_path)
         // Each stream named explicitly rather than a blanket `-map 0`. The
@@ -318,7 +319,7 @@ fn concat_reencode(
 
     let (encoder_name, pix_fmt, extra_args, _info) = resolve_encoder(options, width, height);
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = command("ffmpeg");
     cmd.args(["-y", "-nostdin", "-v", "error"]);
     for part in parts {
         cmd.arg("-i").arg(&part.path);

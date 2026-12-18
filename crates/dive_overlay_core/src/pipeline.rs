@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,6 +14,7 @@ use crate::ffprobe::{probe_video, ColorTags, VideoInfo};
 use crate::model::{ClipJob, DiveSample, Field, DEFAULT_FIELDS};
 use crate::overlay::{build_overlay_lines, draw_yuv, Graph, GraphStyle, Look, OverlayCache};
 use crate::subtitle::build_srt;
+use crate::tools::command;
 use crate::transparent::process_clip_transparent;
 use crate::yuv::{ColorRange, Yuv420Frame};
 
@@ -355,7 +356,7 @@ fn run_hw_encoder_probe(encoder_name: &str, pix_fmt: &str, width: u32, height: u
     if width == 0 || height == 0 {
         return false;
     }
-    Command::new("ffmpeg")
+    command("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args([
             "-f",
@@ -782,7 +783,7 @@ fn spawn_decoder(
     hw_accel: bool,
 ) -> Result<DecodeProcess, CoreError> {
     let fps_arg = format!("{fps}");
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = command("ffmpeg");
     cmd.args(["-nostdin", "-v", "error"]);
     if hw_accel {
         // Falls back to software by itself where there's no such hardware.
@@ -906,7 +907,7 @@ fn spawn_encoder(
     // (further down, from `resolve_encoder`) is unchanged, so full-range
     // sources still get the same single range conversion at encode time that
     // they always did -- via rgb24 before, directly now.
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = command("ffmpeg");
     cmd.args([
         "-y",
         "-v",
@@ -1238,7 +1239,7 @@ pub fn process_clip_subtitles(
 
     progress(0, 1);
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = command("ffmpeg");
     cmd.args(["-y", "-nostdin", "-v", "error"]);
     if let Some(excerpt) = excerpt {
         let (start, duration) = (excerpt.start_sec.to_string(), excerpt.duration_sec.to_string());
@@ -1312,7 +1313,7 @@ pub fn extract_frame_at(video_path: &Path, second: f64) -> Result<RgbImage, Core
     let seek_arg = format!("{second}");
 
     let try_decode = |input_side_seek: bool| -> Result<Option<Vec<u8>>, CoreError> {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = command("ffmpeg");
         cmd.args(["-nostdin", "-v", "error"]);
         if input_side_seek {
             cmd.args(["-ss", &seek_arg]);
@@ -1349,6 +1350,7 @@ pub fn extract_frame_at(video_path: &Path, second: f64) -> Result<RgbImage, Core
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::process::Command;
 
     fn make_test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join("dive_overlay_pipeline_test").join(name);

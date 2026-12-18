@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 
 use chrono::{DateTime, Local, NaiveDateTime, Offset, Utc};
 use serde::Deserialize;
@@ -8,6 +7,7 @@ use serde::Deserialize;
 use crate::clip_clock::{RecordingStart, Timecode};
 use crate::dives::ClipPlacement;
 use crate::error::CoreError;
+use crate::tools::command;
 
 #[derive(Debug, Deserialize)]
 struct FfprobeOutput {
@@ -389,7 +389,7 @@ fn parse_ffprobe_json(bytes: &[u8]) -> Result<VideoInfo, CoreError> {
 }
 
 pub fn probe_video(video_path: &Path) -> Result<VideoInfo, CoreError> {
-    let output = Command::new("ffprobe")
+    let output = command("ffprobe")
         .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])
         .arg(video_path)
         .output()
@@ -411,6 +411,7 @@ pub fn get_video_creation_time_utc(video_path: &Path) -> Result<DateTime<Utc>, C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     const FIXTURE_JSON: &str = r#"
     {

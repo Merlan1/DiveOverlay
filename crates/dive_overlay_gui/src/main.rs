@@ -1,3 +1,6 @@
+// No console window next to the program. Debug builds keep it for their output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +34,9 @@ mod update_check;
 use update_check::UpdateStatus;
 
 fn main() -> eframe::Result {
+    if !cfg!(debug_assertions) {
+        dive_overlay_core::tools::run_without_console();
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 700.0])
