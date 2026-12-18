@@ -21,6 +21,9 @@ use crate::model::ClipJob;
 use crate::pipeline::{process_clip, ProcessingOptions};
 use crate::sync::derive_output_path;
 
+/// File extensions of the videos that can be added.
+pub const VIDEO_EXTENSIONS: [&str; 2] = ["mp4", "mov"];
+
 pub fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -75,6 +78,12 @@ impl LogEntry {
     }
 }
 
+/// Whether a path has one of these extensions, in any case.
+pub fn has_extension(path: &Path, wanted: &[&str]) -> bool {
+    path.extension()
+        .is_some_and(|ext| wanted.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted)))
+}
+
 /// What [`scan_folder`] found, sorted by name.
 pub struct FolderContents {
     pub logs: Vec<PathBuf>,
@@ -92,21 +101,15 @@ pub fn scan_folder(folder: &Path) -> Result<FolderContents, CoreError> {
         .collect();
     paths.sort();
     let with_extension = |wanted: &[&str]| -> Vec<PathBuf> {
-        let matches = |path: &&PathBuf| {
-            path.extension()
-                .is_some_and(|ext| wanted.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted)))
-        };
-        paths.iter().filter(matches).cloned().collect()
+        let matching = paths.iter().filter(|path| has_extension(path, wanted));
+        matching.cloned().collect()
     };
-    let mut videos = with_extension(&["mp4", "mov"]);
+    let mut videos = with_extension(&VIDEO_EXTENSIONS);
     let outputs: Vec<PathBuf> = videos.iter().map(|path| derive_output_path(path, None)).collect();
     let found = videos.len();
     videos.retain(|path| !outputs.contains(path));
     let mut logs = with_extension(&LOG_EXTENSIONS);
-    logs.retain(|path| {
-        let is_xml = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml"));
-        !is_xml || std::fs::read(path).is_ok_and(|bytes| is_dive_xml(&bytes))
-    });
+    logs.retain(|path| !has_extension(path, &["xml"]) || std::fs::read(path).is_ok_and(|bytes| is_dive_xml(&bytes)));
     Ok(FolderContents {
         logs,
         earlier_results: found - videos.len(),

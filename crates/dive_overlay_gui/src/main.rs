@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use dive_overlay_core::batch::{
-    file_label, format_remaining, plan_runs, probe_clips, process_runs, scan_folder, BatchClip, BatchEvent, DiveRun,
-    FolderContents, LogEntry,
+    file_label, format_remaining, has_extension, plan_runs, probe_clips, process_runs, scan_folder, BatchClip,
+    BatchEvent, DiveRun, FolderContents, LogEntry, VIDEO_EXTENSIONS,
 };
 use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds,
@@ -235,6 +235,13 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_worker(&ctx);
         self.poll_update_check();
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            let files = input.raw.dropped_files.iter();
+            files.filter_map(|file| file.path.clone()).collect()
+        });
+        if !dropped.is_empty() {
+            self.add_dropped(dropped);
+        }
 
         egui::Panel::top("general").show(ui, |ui| {
             self.ui_update_banner(ui);
@@ -250,6 +257,7 @@ impl eframe::App for App {
 
         self.ui_clip_dialog(&ctx);
         self.ui_preview_window(&ctx);
+        self.ui_drop_hint(&ctx);
 
         if self.running {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -575,6 +583,33 @@ impl App {
         self.add_clips(videos);
     }
 
+    /// Sorts files dropped onto the window by what they are.
+    fn add_dropped(&mut self, paths: Vec<PathBuf>) {
+        let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
+        let (logs, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|path| has_extension(path, &LOG_EXTENSIONS));
+        let (videos, others): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|path| has_extension(path, &VIDEO_EXTENSIONS));
+        for folder in folders {
+            self.add_folder(&folder);
+        }
+        if !logs.is_empty() {
+            self.add_logs(logs);
+        }
+        if !videos.is_empty() {
+            self.add_clips(videos);
+        }
+        if !others.is_empty() {
+            let names: Vec<String> = others.iter().map(|path| file_label(path)).collect();
+            self.log_lines.push(format!(
+                "Can't use {}. Supported are videos ({}) and dive logs ({}).",
+                names.join(", "),
+                VIDEO_EXTENSIONS.join(", "),
+                LOG_EXTENSIONS.join(", ")
+            ));
+        }
+    }
+
     /// Re-reads every log, picking up a changed column mapping or file.
     /// Entries stay where they are, since clips refer to them by index.
     fn reload_logs(&mut self) {
@@ -756,7 +791,7 @@ impl App {
     /// re-sorts by dive time before joining.
     fn add_clips_bulk(&mut self) {
         let Some(paths) = rfd::FileDialog::new()
-            .add_filter("Video", &["mp4", "MP4", "mov", "MOV"])
+            .add_filter("Video", &VIDEO_EXTENSIONS)
             .pick_files()
         else {
             return;
@@ -1337,6 +1372,23 @@ impl App {
         })
     }
 
+    /// Covers the window while files are held over it.
+    fn ui_drop_hint(&self, ctx: &egui::Context) {
+        if ctx.input(|input| input.raw.hovered_files.is_empty()) {
+            return;
+        }
+        let area = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_hint")));
+        painter.rect_filled(area, 0.0, egui::Color32::from_black_alpha(200));
+        painter.text(
+            area.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop videos, dive logs or folders here",
+            egui::FontId::proportional(24.0),
+            egui::Color32::WHITE,
+        );
+    }
+
     fn ui_execution(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             if ui
@@ -1581,6 +1633,34 @@ mod tests {
             app.restore_settings(unusable);
             assert_eq!(app.settings, Settings::default());
         }
+    }
+
+    #[test]
+    fn dropped_files_go_where_they_belong() {
+        let dir = make_test_dir("dropped");
+        let csv = "sample time (min),sample depth (m)\n0:00,1.0\n0:01,2.0\n";
+        std::fs::write(dir.join("dive.CSV"), csv).unwrap();
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        let day = dir.join("day");
+        std::fs::create_dir(&day).unwrap();
+        std::fs::write(day.join("other.csv"), csv).unwrap();
+        synth_clip(&dir, "b.mp4", 1, 5);
+        std::fs::rename(dir.join("b.mp4"), dir.join("b.MP4")).unwrap();
+        synth_clip(&dir, "a.mov", 1, 5);
+
+        let mut app = App::default();
+        let names = ["b.MP4", "notes.txt", "dive.CSV", "a.mov", "day"];
+        app.add_dropped(names.map(|name| dir.join(name)).to_vec());
+
+        let clips: Vec<String> = app.entries.iter().map(|e| file_label(&e.video_path)).collect();
+        assert_eq!(clips, ["a.mov", "b.MP4"], "in the order of Add clips...");
+        let logs: Vec<String> = app.logs.iter().map(LogEntry::name).collect();
+        assert_eq!(logs, ["other.csv", "dive.CSV"]);
+        let complaints: Vec<&String> = app.log_lines.iter().filter(|line| line.contains("Can't")).collect();
+        assert!(
+            matches!(&complaints[..], [line] if line.contains("notes.txt")),
+            "{complaints:?}"
+        );
     }
 
     #[test]

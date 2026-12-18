@@ -55,7 +55,7 @@ Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m
 cargo run --release --bin dive_overlay_gui
 ```
 
-Add your dive logs and clips (**Add folder...** takes every video and dive log in a folder at once), set fields, choose a mode and codec/preset/hardware acceleration, sync one clip, then start processing.
+Add your dive logs and clips (drag them onto the window, or use **Add folder...** for every video and dive log in a folder at once), set fields, choose a mode and codec/preset/hardware acceleration, sync one clip, then start processing.
 
 ![The main window with three dive logs and 22 clips: one clip is synced by hand, the others are placed automatically](screenshots/gui.png)
 
