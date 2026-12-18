@@ -7,9 +7,11 @@
 
 use std::collections::HashMap;
 
+use chrono::DateTime;
+
 use crate::clip_clock::RecordingStart;
-use crate::csv_data::load_dives_from_bytes;
 use crate::error::CoreError;
+use crate::import::load_dives;
 use crate::model::DiveSample;
 
 /// How far outside a dive, by the clocks, a clip may lie and still be assigned
@@ -17,25 +19,25 @@ use crate::model::DiveSample;
 /// reaching into the next dive.
 const CLOCK_TOLERANCE_SEC: f64 = 120.0;
 
-/// One dive's samples. A CSV may hold several.
+/// One dive's samples. A log file may hold several.
 #[derive(Debug, Clone)]
 pub struct DiveLog {
-    /// Tells this dive from the others in its CSV: the dive number, else the
+    /// Tells this dive from the others in its file: the dive number, else the
     /// start time or position. `None` if it's the only one. Safe to use in a
     /// file name.
     pub label: Option<String>,
     pub samples: Vec<DiveSample>,
     /// Each sample's `elapsed_sec`, for lookups.
     pub times: Vec<f64>,
-    /// Wall-clock start as seconds since 1970-01-01 00:00 *local*, if the CSV
-    /// has date and time columns.
+    /// Wall-clock start as seconds since 1970-01-01 00:00 *local*, if the
+    /// file has it.
     pub start_local_sec: Option<f64>,
 }
 
 impl DiveLog {
-    /// Loads every dive in a CSV; never returns an empty list.
-    pub fn load_all(csv: &[u8], column_map: &HashMap<String, String>) -> Result<Vec<Self>, CoreError> {
-        let mut dives = load_dives_from_bytes(csv, column_map)?;
+    /// Loads every dive in a log file; never returns an empty list.
+    pub fn load_all(bytes: &[u8], column_map: &HashMap<String, String>) -> Result<Vec<Self>, CoreError> {
+        let mut dives = load_dives(bytes, column_map)?;
         // Dive logs also export one-line-per-dive summaries, whose `time` and
         // `maxdepth` columns pass for a single sample at, say, 13:50:12.
         dives.retain(|dive| dive.samples.len() >= 2);
@@ -74,6 +76,12 @@ impl DiveLog {
     /// Dive-elapsed time of the last sample.
     pub fn end_sec(&self) -> f64 {
         self.times.last().copied().unwrap_or(0.0)
+    }
+
+    /// When the dive was, for picking one out of a whole logbook.
+    pub fn start_text(&self) -> Option<String> {
+        let start = DateTime::from_timestamp(self.start_local_sec? as i64, 0)?;
+        Some(start.format("%Y-%m-%d %H:%M").to_string())
     }
 
     pub fn span(&self) -> DiveSpan {

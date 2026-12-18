@@ -22,13 +22,19 @@ use dive_overlay_core::{ClipJob, CoreError};
 
 /// Overlays dive telemetry from a CSV onto a video.
 #[derive(Parser, Debug)]
-#[command(about = "Overlays dive telemetry from a CSV onto a video")]
+#[command(about = "Overlays dive telemetry from a dive log onto a video")]
 struct Args {
-    /// Path to the CSV file. Can be used multiple times, and a file may hold
-    /// several dives; each clip is then assigned to its dive by the clocks.
-    /// Optional with --folder, which otherwise uses every CSV in the folder
-    #[arg(long, required_unless_present = "folder")]
+    /// Path to the dive log: CSV, UDDF or Subsurface (.ssrf/.xml). Can be
+    /// used multiple times, and a file may hold several dives; each clip is
+    /// then assigned to its dive by the clocks.
+    /// Optional with --folder, which otherwise uses every log in the folder
+    #[arg(long, visible_alias = "log", required_unless_present = "folder")]
     csv: Vec<PathBuf>,
+
+    /// Of logs that hold several dives, only use this one: its number, or its
+    /// start time ("2026-09-06 13-50") if it has none. Can be used multiple times
+    #[arg(long)]
+    dive: Vec<String>,
 
     /// Process every video in this folder (not its subfolders). Sync one or
     /// more of them with --clip; the others follow from their recording times
@@ -219,15 +225,16 @@ fn plan_several_dives(args: &Args, synced: Vec<ClipJob>) -> Result<Vec<DiveRun>>
         for log in LogEntry::load(csv, &args.column_map) {
             match &log.log {
                 Ok(_) => logs.push(log),
-                // A folder may well hold CSVs that aren't dive logs.
+                // A folder may well hold files that aren't dive logs.
                 Err(e) if args.csv.is_empty() => eprintln!("Warning: left out {}: {e}", file_label(csv)),
                 Err(e) => bail!("{}: {e}", csv.display()),
             }
         }
     }
     if logs.is_empty() {
-        bail!("No dive logs (CSV) found");
+        bail!("No dive logs found");
     }
+    keep_chosen_dives(&mut logs, &args.dive)?;
 
     // The same file may be spelled differently in --clip than in the folder.
     let same_file = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
@@ -289,6 +296,30 @@ fn plan_several_dives(args: &Args, synced: Vec<ClipJob>) -> Result<Vec<DiveRun>>
         );
     }
     Ok(runs)
+}
+
+/// Drops the dives `--dive` doesn't name. A file's only dive has no label to
+/// go by and always stays.
+fn keep_chosen_dives(logs: &mut Vec<LogEntry>, wanted: &[String]) -> Result<()> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let labels: Vec<&str> = logs.iter().filter_map(|log| log.label.as_deref()).collect();
+    if let Some(missing) = wanted.iter().find(|wanted| !labels.contains(&wanted.trim())) {
+        const SHOWN: usize = 20;
+        let newest = labels[labels.len().saturating_sub(SHOWN)..].join(", ");
+        match labels.len() {
+            0 => bail!("--dive {missing}: no log holds several dives to choose from"),
+            n if n > SHOWN => bail!("Dive {missing} not found. The last of the {n} dives: {newest}"),
+            _ => bail!("Dive {missing} not found. Available: {newest}"),
+        }
+    }
+    logs.retain(|log| {
+        log.label
+            .as_deref()
+            .is_none_or(|label| wanted.iter().any(|wanted| wanted.trim() == label))
+    });
+    Ok(())
 }
 
 fn place(logs: &[LogEntry], clips: &mut [BatchClip]) {
@@ -457,8 +488,16 @@ fn main() -> Result<()> {
 
     let single = match (&args.folder, args.csv.as_slice()) {
         (None, [csv]) => match load_samples(csv, &column_map) {
-            Ok(samples) => Some((csv, samples)),
-            Err(CoreError::SeveralDives(_)) => None,
+            Ok(samples) if args.dive.is_empty() => Some((csv, samples)),
+            Ok(_) | Err(CoreError::SeveralDives(_)) => {
+                let mut logs = LogEntry::load(csv, &args.column_map);
+                keep_chosen_dives(&mut logs, &args.dive)?;
+                // Left with one dive, the clips belong to it whatever the clocks say.
+                match logs.as_slice() {
+                    [LogEntry { log: Ok(log), .. }] => Some((csv, log.samples.clone())),
+                    _ => None,
+                }
+            }
             Err(e) => return Err(e.into()),
         },
         _ => None,

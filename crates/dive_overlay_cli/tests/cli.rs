@@ -228,6 +228,49 @@ fn a_folder_is_synced_from_one_clip_and_combined_per_dive() {
     assert!(!dir.join("a_overlay.mp4").exists());
 }
 
+/// A whole logbook: the clocks find the dive, `--dive` overrules them.
+#[test]
+fn reads_a_subsurface_logbook_and_picks_a_dive_from_it() {
+    let dir = make_day("logbook");
+    let dive = |number: u32, time: &str, depth: u32| {
+        format!(
+            "<dive number='{number}' date='2026-09-06' time='{time}'><divecomputer>\
+             <sample time='0:00 min' depth='{depth}.0 m'/><sample time='30:00 min' depth='{depth}.0 m'/>\
+             </divecomputer></dive>"
+        )
+    };
+    let dives = dive(7, "10:00:00", 5) + &dive(8, "14:00:00", 6);
+    let log = dir.join("logbook.xml");
+    std::fs::write(
+        &log,
+        format!("<divelog program='subsurface'><dives>{dives}</dives></divelog>"),
+    )
+    .unwrap();
+    // What some cameras write next to each video.
+    std::fs::write(dir.join("a.xml"), "<?xml version='1.0'?><NonRealTimeMeta/>").unwrap();
+
+    let sync = ["--clip", "a.mp4|0|2:00"];
+    let (ok, stdout, stderr) = run(&[&sync[..], &["--dry-run"]].concat(), &[("--folder", &dir)]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stdout.contains("a.mp4 -> starts at dive time 02:00 (logbook.xml, dive 7)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("(logbook.xml, dive 8, auto-sync)"), "{stdout}");
+    assert!(!stderr.contains("a.xml"), "{stderr}");
+
+    let video = dir.join("a.mp4");
+    let paths = [("--log", log.as_path()), ("--video", video.as_path())];
+    let args = ["--csv-sync-mmss", "2:00", "--mode", "subtitles", "--dive"];
+    let (ok, _, stderr) = run(&[&args[..], &["8"]].concat(), &paths);
+    assert!(ok, "{stderr}");
+    let srt = std::fs::read_to_string(dir.join("a_overlay.srt")).unwrap();
+    assert!(srt.contains("Dive time: 02:00\nDepth: 6.0 m"), "{srt}");
+
+    let (ok, _, stderr) = run(&[&args[..], &["9"]].concat(), &paths);
+    assert!(!ok && stderr.contains("Dive 9 not found. Available: 7, 8"), "{stderr}");
+}
+
 #[test]
 fn several_csvs_and_a_broken_clip() {
     let dir = make_day("several_csvs");

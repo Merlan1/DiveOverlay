@@ -1,6 +1,6 @@
 # Dive Data Overlay
 
-Overlays dive-computer CSV telemetry (depth, temperature, pressure, heart rate, dive time) onto video. Supports multiple clips with gaps, per-clip sync points, automatic sync via each MP4's recording time, and combining all of a dive's clips into one video.
+Overlays dive-computer telemetry (depth, temperature, pressure, heart rate, dive time) onto video. Supports multiple clips with gaps, per-clip sync points, automatic sync via each MP4's recording time, and combining all of a dive's clips into one video.
 
 ![A pike filmed underwater, with dive time, depth and temperature in the top left corner and the dive's depth profile in the bottom left](screenshots/overlay.jpg)
 
@@ -25,11 +25,21 @@ Binaries land in `target/release/dive_overlay_cli(.exe)` and `target/release/div
 
 ## Workspace layout
 
-- `crates/dive_overlay_core` — CSV parsing, sample lookup, overlay drawing, ffprobe wrapper, ffmpeg pipeline, multi-clip/auto-sync
+- `crates/dive_overlay_core` — dive log import (CSV, UDDF, Subsurface), sample lookup, overlay drawing, ffprobe wrapper, ffmpeg pipeline, multi-clip/auto-sync
 - `crates/dive_overlay_cli` — CLI binary (clap)
 - `crates/dive_overlay_gui` — GUI binary (egui/eframe)
 
-## CSV format
+## Dive logs
+
+| Format | Files | Notes |
+| --- | --- | --- |
+| CSV | `.csv` | See below |
+| Subsurface | `.ssrf`, `.xml` | Your logbook file as it is, no export needed |
+| UDDF | `.uddf`, `.xml` | Most dive log programs can export it |
+
+Depth, temperature, tank pressure and heart rate are read if the file has them. A logbook with many dives is fine: clips find their dive by date and time, and you can choose another one in the GUI or with `--dive`. Dives without a depth profile are left out. If several tanks were recorded, the first one's pressure is shown; if several dive computers were, the first one that has samples is used. Garmin FIT files aren't supported yet.
+
+### CSV format
 
 Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m)`, `sample temperature (C)`, `sample pressure (bar)`, `sample heartrate` (see `dive.csv` for a sample file). Columns may be separated by commas, semicolons or tabs, and decimals may use a point or a comma. Elapsed time is `mm:ss` or `hh:mm:ss`; a plain number counts as minutes if the header contains `(min)`, otherwise as seconds. A file may hold several dives. Use `--column-map` to override auto-detection.
 
@@ -41,7 +51,7 @@ Column names are recognized flexibly, e.g. `sample time (min)`, `sample depth (m
 cargo run --release --bin dive_overlay_gui
 ```
 
-Add your dive logs and clips (**Add folder...** takes every video and CSV in a folder at once), set fields, choose a mode and codec/preset/hardware acceleration, sync one clip, then start processing.
+Add your dive logs and clips (**Add folder...** takes every video and dive log in a folder at once), set fields, choose a mode and codec/preset/hardware acceleration, sync one clip, then start processing.
 
 ![The main window with three dive logs and 22 clips: one clip is synced by hand, the others are placed automatically](screenshots/gui.png)
 
@@ -77,7 +87,7 @@ cargo run --release --bin dive_overlay_cli -- \
 `--dry-run` only shows which clip goes to which dive, at what time, and which files would be written. Check that, then run it again without the flag.
 
 - All videos in the folder are used, except `<video_stem>_overlay.mp4` results of an earlier run. Subfolders are left out.
-- All CSVs in the folder are used, unless you name the ones you want with `--csv` (repeatable). That also settles clips that fit several overlapping logs, such as a buddy's.
+- All dive logs in the folder are used, unless you name the ones you want with `--csv` (repeatable). That also settles clips that fit several overlapping logs, such as a buddy's.
 - `--clip` gives a clip's sync point, see below. Its path may be relative to the folder. Sync more clips if a dive is off: each of the others follows the nearest one, preferably of its own dive.
 - With `--merge-output` and several dives, each gets its own file with the log's name appended (`lake-day_Dive1.mp4`).
 - Clips without a dive or a sync point are skipped, and the output says why. If no clip is synced, nothing is rendered.
@@ -153,7 +163,8 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 
 | Flag | Description |
 | --- | --- |
-| `--csv dive.csv` | Dive log; repeatable, optional with `--folder` |
+| `--csv dive.csv` (or `--log`) | Dive log (CSV, UDDF or Subsurface); repeatable, optional with `--folder` |
+| `--dive 49` | Of logs that hold several dives, only use this one; repeatable |
 | `--folder DIR` | Process every video in a folder, see above |
 | `--dry-run` | Only show what would be done |
 | `--output out.mp4` | Custom output filename |

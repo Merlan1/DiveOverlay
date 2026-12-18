@@ -14,6 +14,7 @@ use dive_overlay_core::csv_data::{
 };
 use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::probe_video;
+use dive_overlay_core::import::LOG_EXTENSIONS;
 use dive_overlay_core::overlay::{
     build_overlay_lines, draw_depth_graph, draw_overlay, GraphStyle, OverlayCache, GRAPH_STYLES,
 };
@@ -353,9 +354,10 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Dive logs (CSV):");
+            ui.label("Dive logs:");
             if ui.button("Add logs...").clicked() {
-                if let Some(paths) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_files() {
+                let dialog = rfd::FileDialog::new().add_filter("Dive logs (CSV, UDDF, Subsurface)", &LOG_EXTENSIONS);
+                if let Some(paths) = dialog.pick_files() {
                     self.add_logs(paths);
                 }
             }
@@ -484,7 +486,8 @@ impl App {
                         match &entry.log {
                             Ok(log) => {
                                 let length = format_duration(log.end_sec());
-                                ui.label(format!("{length} long, {} samples", log.samples.len()));
+                                let start = log.start_text().map_or(String::new(), |start| format!("{start}, "));
+                                ui.label(format!("{start}{length} long, {} samples", log.samples.len()));
                             }
                             Err(e) => {
                                 ui.colored_label(egui::Color32::RED, format!("Couldn't read this. {e}"));
@@ -507,7 +510,7 @@ impl App {
         self.update_clips();
     }
 
-    /// Adds every video and CSV in a folder, leaving out subfolders and the
+    /// Adds every video and dive log in a folder, leaving out subfolders and the
     /// videos an earlier run put there.
     fn add_folder(&mut self, folder: &Path) {
         let FolderContents {

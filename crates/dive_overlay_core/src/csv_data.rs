@@ -5,11 +5,12 @@ use std::path::Path;
 use chrono::NaiveDateTime;
 
 use crate::error::CoreError;
+use crate::import::load_dives;
 use crate::model::{DiveSample, Field, ALLOWED_FIELD_NAMES};
 
 const COLUMN_MAP_KEYS: [&str; 7] = ["time", "depth", "temp", "pressure", "hr", "date", "clock"];
 
-fn strip_bom(bytes: &[u8]) -> &[u8] {
+pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
@@ -230,7 +231,7 @@ fn datetime_column_indices(
 /// A dive's wall-clock start from its date and time cells, or `None` if they
 /// are empty or in an unknown format. Meant for telling several dives apart,
 /// so not knowing is fine and never an error.
-fn parse_start((date, clock): &(String, String)) -> Option<NaiveDateTime> {
+pub(crate) fn parse_start((date, clock): &(String, String)) -> Option<NaiveDateTime> {
     let text = format!("{date} {clock}");
     [
         "%Y-%m-%d %H:%M:%S",
@@ -367,28 +368,28 @@ fn parse_elapsed_sec(value: &str, header: &str) -> Result<f64, CoreError> {
     })
 }
 
-/// One dive of a CSV, which may hold several.
+/// One dive of a log file, which may hold several.
 #[derive(Debug, Clone)]
 pub struct LoggedDive {
-    /// The `dive number` column, if there is one.
+    /// The diver's number for it, if the file says.
     pub number: Option<String>,
     /// By the dive computer's clock, so local time.
     pub start: Option<NaiveDateTime>,
     pub samples: Vec<DiveSample>,
 }
 
-/// Loads a CSV that holds a single dive.
+/// Loads a log of any format that holds a single dive.
 pub fn load_samples(csv_path: &Path, column_map: &HashMap<String, String>) -> Result<Vec<DiveSample>, CoreError> {
     load_samples_from_bytes(&fs::read(csv_path)?, column_map)
 }
 
-/// `load_samples` for a CSV that is already in memory: a browser hands over
+/// `load_samples` for a log that is already in memory: a browser hands over
 /// a picked file's contents, never a path.
 pub fn load_samples_from_bytes(
     bytes: &[u8],
     column_map: &HashMap<String, String>,
 ) -> Result<Vec<DiveSample>, CoreError> {
-    let mut dives = load_dives_from_bytes(bytes, column_map)?;
+    let mut dives = load_dives(bytes, column_map)?;
     // Mixing them would put one dive's readings on another's video.
     if dives.len() > 1 {
         return Err(CoreError::SeveralDives(dives.len()));

@@ -4,6 +4,7 @@ pub mod csv_data;
 pub mod dives;
 pub mod error;
 pub mod ffprobe;
+pub mod import;
 pub mod lookup;
 pub mod merge;
 pub mod model;

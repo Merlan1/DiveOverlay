@@ -15,6 +15,7 @@ use crate::csv_data::{format_signed_duration_precise, parse_column_map};
 use crate::dives::{ClipPlacement, DiveLog, DiveSpan};
 use crate::error::CoreError;
 use crate::ffprobe::probe_video;
+use crate::import::{is_dive_xml, LOG_EXTENSIONS};
 use crate::merge::{finish_merge, plan_merge, MergePlan};
 use crate::model::ClipJob;
 use crate::pipeline::{process_clip, ProcessingOptions};
@@ -82,7 +83,7 @@ pub struct FolderContents {
     pub earlier_results: usize,
 }
 
-/// Finds every video and CSV in a folder, not looking into subfolders.
+/// Finds every video and dive log in a folder, not looking into subfolders.
 pub fn scan_folder(folder: &Path) -> Result<FolderContents, CoreError> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(folder)?
         .flatten()
@@ -101,8 +102,13 @@ pub fn scan_folder(folder: &Path) -> Result<FolderContents, CoreError> {
     let outputs: Vec<PathBuf> = videos.iter().map(|path| derive_output_path(path, None)).collect();
     let found = videos.len();
     videos.retain(|path| !outputs.contains(path));
+    let mut logs = with_extension(&LOG_EXTENSIONS);
+    logs.retain(|path| {
+        let is_xml = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml"));
+        !is_xml || std::fs::read(path).is_ok_and(|bytes| is_dive_xml(&bytes))
+    });
     Ok(FolderContents {
-        logs: with_extension(&["csv"]),
+        logs,
         earlier_results: found - videos.len(),
         videos,
     })
