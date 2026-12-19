@@ -74,8 +74,8 @@ If a clip can't be processed, the log says why and the run goes on with the next
 
 **Sync preview** (double-click a clip's dive time, or select the clip → *Sync preview*) walks the two steps in order:
 
-1. The `-1 min … +1 min` buttons scrub the **video sync point** and re-seek the clip. Use them to land on the frame where the dive computer is readable; the readout shows the position and the clip length, and scrubbing stops at both ends of the video.
-2. Type the dive time the computer reads in that frame into the **CSV sync** field. The overlay redraws as you type, so you can check it against what's on screen — if the two agree, the clip is synced.
+1. **Play** the clip, drag the slider or use the `-1 min … +1 min` buttons to get to a frame where the dive computer is readable.
+2. Type the dive time the computer reads in that frame into the **CSV sync** field. The overlay redraws as you type, so you can check it against what's on screen — if the two agree, the clip is synced. Moving through the video afterwards doesn't change the sync, so you can also check it elsewhere; only entering a dive time does.
 
 ![The sync preview: the dive computer in the frame reads 0:35, the same as the CSV sync field and the overlay](screenshots/sync-preview.jpg)
 

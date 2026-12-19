@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use dive_overlay_core::batch::{
     file_label, format_remaining, has_extension, plan_runs, probe_clips, process_runs, scan_folder, set_extension,
@@ -16,15 +17,16 @@ use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds,
 };
 use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
-use dive_overlay_core::ffprobe::{probe_video, Rotation, ROTATIONS};
+use dive_overlay_core::ffprobe::{probe_video, Rotation, VideoInfo, ROTATIONS};
 use dive_overlay_core::import::LOG_EXTENSIONS;
 use dive_overlay_core::layout::{Area, Corner, Element, Layout, Position, SnapLines, CORNERS, POSITIONS};
 use dive_overlay_core::model::FIELDS;
 use dive_overlay_core::overlay::{build_overlay_lines, Graph, OverlayCache, GRAPH_STYLES};
 use dive_overlay_core::pipeline::{
-    extract_frame_at, Excerpt, OutputMode, ProcessingOptions, CODECS, OUTPUT_MODES, OUTPUT_RESOLUTIONS, PRESETS,
+    Excerpt, OutputMode, OutputResolution, ProcessingOptions, CODECS, OUTPUT_MODES, OUTPUT_RESOLUTIONS, PRESETS,
     QUALITIES,
 };
+use dive_overlay_core::player::{Next, Player, PlayerFrame};
 use dive_overlay_core::project::{Project, ProjectClip, ProjectLog, PROJECT_EXTENSION};
 use dive_overlay_core::settings::{layout_from_json, layout_to_json, Settings};
 use dive_overlay_core::units::UNIT_SYSTEMS;
@@ -86,10 +88,10 @@ impl ClipEntry {
         self.rotation.unwrap_or(self.noted_rotation)
     }
 
-    /// Dive time of the frame at `video_sync_sec`. An unsynced clip is shown
-    /// as if the dive began with it.
-    fn preview_dive_sec(&self) -> f64 {
-        self.placement.sync.map_or(0.0, |sync| sync.dive_start_sec) + self.video_sync_sec
+    /// Dive time of the clip's frame at `second`. An unsynced clip is shown as
+    /// if the dive began with it.
+    fn dive_sec_at(&self, second: f64) -> f64 {
+        self.placement.sync.map_or(0.0, |sync| sync.dive_start_sec) + second
     }
 }
 
@@ -182,25 +184,116 @@ enum PreviewPurpose {
 struct PreviewState {
     purpose: PreviewPurpose,
     clip_index: usize,
-    /// The picture without the overlay. That lies on top of it in separate
-    /// textures, so moving it around doesn't touch the picture, which takes a
-    /// seek to decode and is large.
-    picture: egui::TextureHandle,
+    /// The clip as it is, and the size the overlay is laid out for, which is
+    /// after turning it.
+    info: VideoInfo,
     size: (u32, u32),
+    player: Player,
+    /// The player got to the end of the clip.
+    ended: bool,
+    /// Where in the clip we are. The sync point only follows when the user
+    /// enters a dive time here.
+    position: f64,
+    /// The picture we're waiting for.
+    target: Option<f64>,
+    /// When playing began, and from where.
+    playing: Option<(Instant, f64)>,
+    /// Decoded, but not due yet.
+    upcoming: Option<PlayerFrame>,
+    /// The picture without the overlay, reduced to at most 1080p, and which
+    /// second it shows. The overlay lies on top of it in separate textures, so
+    /// moving it around doesn't touch the picture.
+    picture: Option<(egui::TextureHandle, f64)>,
     overlay: OverlayCache,
     /// The info box and the depth graph, as in `PARTS`.
     tiles: [Option<ShownTile>; 2],
     selected: Option<usize>,
     drag: Option<Drag>,
-    /// Clip length, so the scrub buttons can't walk off the end of the
-    /// video into an opaque "could not read a frame" error.
-    duration_sec: f64,
     /// The clip's dive, cached alongside the frame.
     log: Arc<DiveLog>,
     /// Edit buffer for the CSV sync field. Half-typed values like `1:` are
     /// held here and only written back to the clip once they parse.
     csv_sync_edit: String,
     csv_sync_error: Option<String>,
+}
+
+impl PreviewState {
+    /// So the scrub buttons can't walk off the end of the video. 0 if ffprobe
+    /// didn't say.
+    fn duration_sec(&self) -> f64 {
+        self.info.duration_sec.unwrap_or(0.0)
+    }
+
+    /// Takes what the player has for now. Returns an error to show.
+    fn advance(&mut self, ctx: &egui::Context) -> Option<String> {
+        let due = match (self.target, self.playing) {
+            (Some(target), _) => target,
+            (None, Some((since, from))) => from + since.elapsed().as_secs_f64(),
+            (None, None) => return None,
+        };
+        // Frames are this close to where they were asked for.
+        let half_a_frame = 0.5 / self.info.fps;
+        let mut newest = None;
+        let mut error = None;
+        loop {
+            let frame = match self.upcoming.take().map_or_else(|| self.player.try_next(), Next::Frame) {
+                Next::Frame(frame) => frame,
+                Next::NotYet => {
+                    // Decoding can't keep up: play slower instead of jumping.
+                    if self.playing.is_some() && self.target.is_none() {
+                        let reached = newest
+                            .as_ref()
+                            .map_or(self.position, |frame: &PlayerFrame| frame.second);
+                        if due - reached > 0.2 {
+                            self.playing = Some((Instant::now(), reached));
+                        }
+                    }
+                    break;
+                }
+                Next::End => {
+                    self.ended = true;
+                    (self.playing, self.target) = (None, None);
+                    break;
+                }
+                Next::Failed(e) => {
+                    (self.playing, self.target) = (None, None);
+                    error = Some(e.to_string());
+                    break;
+                }
+            };
+            if self.target.is_some() {
+                if frame.second + half_a_frame >= due {
+                    self.target = None;
+                    // Not while it was still loading.
+                    self.playing = self.playing.map(|_| (Instant::now(), frame.second));
+                    newest = Some(frame);
+                    break;
+                }
+            } else if frame.second > due {
+                self.upcoming = Some(frame);
+                break;
+            } else {
+                newest = Some(frame);
+            }
+        }
+        if let Some(frame) = newest {
+            if self.playing.is_some() {
+                self.position = frame.second;
+            }
+            self.picture = Some((load_picture(ctx, &frame.image), frame.second));
+        }
+        if self.playing.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(half_a_frame));
+        }
+        error
+    }
+}
+
+fn open_player(ctx: &egui::Context, entry: &ClipEntry, info: &VideoInfo, second: f64) -> Player {
+    let ctx = ctx.clone();
+    let on_frame = move || ctx.request_repaint();
+    let resolution = OutputResolution::Fhd1080p;
+    Player::open(&entry.video_path, info, second, entry.rotation, resolution, on_frame)
 }
 
 struct ShownTile {
@@ -236,7 +329,7 @@ fn layout_part(layout: &mut Layout, part: usize) -> &mut Element {
 /// Applies one scrub step to a video sync point, keeping it inside the clip.
 /// `duration_sec` of 0 means ffprobe didn't report one, in which case only
 /// the lower bound is enforced.
-fn scrubbed_video_sync(current: f64, delta: f64, duration_sec: f64) -> f64 {
+fn scrubbed_position(current: f64, delta: f64, duration_sec: f64) -> f64 {
     let moved = current + delta;
     if duration_sec > 0.0 {
         // A hair short of the end: seeking to exactly the duration lands
@@ -1229,7 +1322,7 @@ impl App {
         let entry = &mut self.entries[index];
         entry.rotation = Some(rotation).filter(|rotation| *rotation != entry.noted_rotation);
         if self.preview.as_ref().is_some_and(|preview| preview.clip_index == index) {
-            self.refresh_preview_frame(ctx);
+            self.reopen_preview(ctx);
         }
     }
 
@@ -1343,6 +1436,15 @@ impl App {
         if self.preview.is_none() {
             return;
         }
+        if let Some(error) = self.preview.as_mut().and_then(|preview| preview.advance(ctx)) {
+            self.log_lines.push(format!("Preview failed: {error}"));
+        }
+        if let Some(preview) = self.preview.as_mut().filter(|preview| preview.playing.is_some()) {
+            let entry = self.entries.get(preview.clip_index);
+            if let Some(entry) = entry.filter(|entry| !entry.csv_sync_mmss.is_empty()) {
+                preview.csv_sync_edit = format_duration(entry.dive_sec_at(preview.position));
+            }
+        }
         if self.preview.as_ref().unwrap().purpose == PreviewPurpose::Arrange {
             let mut open = true;
             egui::Window::new("Arrange overlay")
@@ -1356,7 +1458,9 @@ impl App {
             return;
         }
         let clip_index = self.preview.as_ref().unwrap().clip_index;
-        let mut scrub: Option<f64> = None;
+        let mut go_to: Option<f64> = None;
+        let mut play: Option<bool> = None;
+        let playing = self.preview.as_ref().is_some_and(|preview| preview.playing.is_some());
         let mut reload = false;
         let mut csv_sync_edited = false;
         let mut turned: Option<Rotation> = None;
@@ -1382,7 +1486,7 @@ impl App {
                     });
                 }
 
-                ui.weak("1. Scrub to the frame where the dive computer is readable.");
+                ui.weak("1. Play or scrub to a frame where the dive computer is readable.");
                 ui.horizontal(|ui| {
                     for (label, delta) in [
                         ("-1 min", -60.0),
@@ -1395,7 +1499,8 @@ impl App {
                         ("+1 min", 60.0),
                     ] {
                         if ui.button(label).clicked() {
-                            scrub = Some(delta);
+                            let preview = self.preview.as_ref();
+                            go_to = preview.map(|p| scrubbed_position(p.position, delta, p.duration_sec()));
                         }
                     }
                     if ui.button("Reload").clicked() {
@@ -1403,12 +1508,33 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    let position = self.entries.get(clip_index).map(|e| e.video_sync_sec).unwrap_or(0.0);
-                    let duration = self.preview.as_ref().map(|p| p.duration_sec).unwrap_or(0.0);
+                    let Some(preview) = self.preview.as_mut() else { return };
+                    let label = if playing { "Pause" } else { "Play" };
+                    if ui.add_sized([50.0, 18.0], egui::Button::new(label)).clicked() {
+                        play = Some(!playing);
+                    }
+                    let duration = preview.duration_sec();
                     if duration > 0.0 {
-                        ui.label(format!("Video sync: {position:.2} s of {duration:.2} s"));
+                        ui.spacing_mut().slider_width = (ui.available_width() - 170.0).max(100.0);
+                        let mut second = preview.position;
+                        let last = scrubbed_position(duration, 0.0, duration);
+                        let slider = ui.add(egui::Slider::new(&mut second, 0.0..=last).show_value(false));
+                        // While dragging, the next picture is only asked for
+                        // once the last one is there.
+                        if slider.changed() && (preview.target.is_none() || !slider.dragged()) {
+                            go_to = Some(second);
+                        } else if slider.changed() {
+                            preview.position = second;
+                        }
+                        if slider.drag_stopped() {
+                            go_to = Some(second);
+                        }
+                        ui.label(format!("{second:.2} s of {duration:.2} s"));
                     } else {
-                        ui.label(format!("Video sync: {position:.2} s"));
+                        ui.label(format!("{:.2} s", preview.position));
+                    }
+                    if preview.target.is_some() {
+                        ui.spinner();
                     }
                 });
 
@@ -1422,6 +1548,9 @@ impl App {
                             ui.add(egui::TextEdit::singleline(&mut preview.csv_sync_edit).desired_width(90.0));
                         if response.changed() {
                             csv_sync_edited = true;
+                        }
+                        if response.gained_focus() && playing {
+                            play = Some(false);
                         }
                     }
                 });
@@ -1440,7 +1569,7 @@ impl App {
                         if other_dive { " (another dive)" } else { "" }
                     ));
                 }
-                if let Some(dive_time) = self.suggested_dive_time(clip_index) {
+                if let Some(dive_time) = self.suggested_dive_time(clip_index).filter(|_| !playing) {
                     ui.horizontal(|ui| {
                         ui.weak(format!("The clocks say {dive_time}, but can be minutes off."));
                         if ui.button("Use").clicked() {
@@ -1468,16 +1597,22 @@ impl App {
         if let Some(rotation) = turned {
             self.rotate_clip(clip_index, rotation, ctx);
         }
-        if let Some(delta) = scrub {
-            let duration = self.preview.as_ref().map(|p| p.duration_sec).unwrap_or(0.0);
-            if let Some(entry) = self.entries.get_mut(clip_index) {
-                entry.video_sync_sec = scrubbed_video_sync(entry.video_sync_sec, delta, duration);
-            }
-            self.update_clips();
-            self.refresh_preview_frame(ctx);
+        if let Some(second) = go_to {
+            self.show_second(second, ctx);
         } else if reload {
+            let position = self.preview.as_ref().map(|preview| preview.position);
             self.render_preview(clip_index, PreviewPurpose::Sync, ctx);
+            if let Some(position) = position {
+                self.show_second(position, ctx);
+            }
+        } else if play == Some(true) {
+            self.play_preview(ctx);
+        } else if play == Some(false) && !csv_sync_edited {
+            self.pause_preview();
         } else if csv_sync_edited {
+            if let Some(preview) = self.preview.as_mut() {
+                preview.playing = None;
+            }
             let text = self
                 .preview
                 .as_ref()
@@ -1491,8 +1626,10 @@ impl App {
             };
             match parsed {
                 Ok(_) => {
-                    if let Some(entry) = self.entries.get_mut(clip_index) {
+                    let position = self.preview.as_ref().map(|preview| preview.position);
+                    if let (Some(entry), Some(position)) = (self.entries.get_mut(clip_index), position) {
                         entry.csv_sync_mmss = text.trim().to_string();
+                        entry.video_sync_sec = position;
                     }
                     self.update_clips();
                     if let Some(preview) = self.preview.as_mut() {
@@ -1521,27 +1658,65 @@ impl App {
         }
     }
 
-    /// Re-seeks after the scrub buttons moved the video sync point, keeping
-    /// the log already loaded for this preview.
-    fn refresh_preview_frame(&mut self, ctx: &egui::Context) {
-        let Some(preview) = self.preview.as_ref() else { return };
-        let idx = preview.clip_index;
-        let Some(entry) = self.entries.get(idx) else { return };
-        let (video_path, second) = (entry.video_path.clone(), entry.video_sync_sec);
-        let rotation = entry.rotation;
-
-        let frame = match extract_frame_at(&video_path, second, rotation) {
-            Ok(frame) => frame,
-            Err(e) => {
-                self.log_lines.push(format!("Preview failed: {e}"));
-                return;
-            }
+    /// Goes to another place in the clip. This doesn't change its sync.
+    fn show_second(&mut self, second: f64, ctx: &egui::Context) {
+        let Some(preview) = self.preview.as_mut() else { return };
+        let Some(entry) = self.entries.get(preview.clip_index) else {
+            return;
         };
-
-        if let Some(preview) = self.preview.as_mut() {
-            preview.size = frame.dimensions();
-            preview.picture = load_picture(ctx, &frame);
+        // Just ahead, it's faster to let the player get there.
+        const NEAR_SEC: f64 = 1.0;
+        let reached = preview.picture.as_ref().map_or(f64::INFINITY, |(_, shown)| *shown);
+        let ahead = second - reached;
+        if preview.ended || preview.target.is_some() || !(0.5 / preview.info.fps..=NEAR_SEC).contains(&ahead) {
+            preview.player = open_player(ctx, entry, &preview.info, second);
+            (preview.upcoming, preview.ended) = (None, false);
         }
+        preview.position = second;
+        preview.target = Some(second);
+        self.pause_preview();
+    }
+
+    fn play_preview(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.preview.as_ref() else { return };
+        // From the end, start over.
+        if preview.ended {
+            self.show_second(0.0, ctx);
+        }
+        if let Some(preview) = self.preview.as_mut() {
+            preview.playing = Some((Instant::now(), preview.position));
+        }
+    }
+
+    /// Stays where playing got to, and shows the dive time there.
+    fn pause_preview(&mut self) {
+        let Some(preview) = self.preview.as_mut() else { return };
+        preview.playing = None;
+        let Some(entry) = self.entries.get_mut(preview.clip_index) else {
+            return;
+        };
+        if entry.csv_sync_mmss.is_empty() {
+            // Only where the preview opens the next time.
+            entry.video_sync_sec = preview.position;
+        } else if (preview.position - entry.video_sync_sec).abs() < 1e-3 {
+            preview.csv_sync_edit = entry.csv_sync_mmss.clone();
+        } else {
+            preview.csv_sync_edit = format_signed_duration_precise(entry.dive_sec_at(preview.position));
+        }
+        preview.csv_sync_error = None;
+    }
+
+    /// The clip is turned differently now.
+    fn reopen_preview(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.preview.as_mut() else { return };
+        let Some(entry) = self.entries.get(preview.clip_index) else {
+            return;
+        };
+        let info = preview.info.clone().rotated(entry.rotation);
+        preview.size = (info.width, info.height);
+        preview.picture = None;
+        let position = preview.position;
+        self.show_second(position, ctx);
     }
 
     /// The preview's picture with the overlay on top. When arranging, both of
@@ -1572,7 +1747,7 @@ impl App {
             edit_layout(ui, preview, picture, &mut options.look.layout);
         }
 
-        let dive_sec = entry.preview_dive_sec();
+        let dive_sec = entry.dive_sec_at(preview.position);
         let (samples, times) = (&preview.log.samples[..], &preview.log.times[..]);
         let units = options.look.units;
         let lines = build_overlay_lines(&options.fields, samples, times, dive_sec, options.interpolate, units);
@@ -1587,7 +1762,10 @@ impl App {
 
         let painter = ui.painter_at(picture);
         let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        painter.image(preview.picture.id(), picture, whole, egui::Color32::WHITE);
+        match &preview.picture {
+            Some((texture, _)) => painter.image(texture.id(), picture, whole, egui::Color32::WHITE),
+            None => painter.rect_filled(picture, 0.0, egui::Color32::from_gray(40)),
+        };
         for (part, (shown, tile)) in preview.tiles.iter_mut().zip(tiles).enumerate() {
             let Some(tile) = tile else {
                 *shown = None;
@@ -1658,19 +1836,28 @@ impl App {
             .ok_or_else(|| {
                 anyhow::anyhow!("No dive log for this clip. Add its log, or pick its dive in the clip table.")
             })?;
-        let duration_sec = probe_video(&entry.video_path)?.duration_sec.unwrap_or(0.0);
-
-        let frame = extract_frame_at(&entry.video_path, entry.video_sync_sec, entry.rotation)?;
+        let info = probe_video(&entry.video_path)?;
+        let shown = info.clone().rotated(entry.rotation);
+        if shown.width == 0 || shown.height == 0 {
+            anyhow::bail!("Could not determine video resolution: {}", entry.video_path.display());
+        }
+        let position = entry.video_sync_sec;
         Ok(PreviewState {
             purpose,
             clip_index: idx,
-            picture: load_picture(ctx, &frame),
-            size: frame.dimensions(),
+            player: open_player(ctx, entry, &info, position),
+            info,
+            size: (shown.width, shown.height),
+            ended: false,
+            position,
+            target: Some(position),
+            playing: None,
+            upcoming: None,
+            picture: None,
             overlay: OverlayCache::new(),
             tiles: [None, None],
             selected: None,
             drag: None,
-            duration_sec,
             log,
             csv_sync_edit: entry.csv_sync_mmss.clone(),
             csv_sync_error: None,
@@ -2337,7 +2524,14 @@ mod tests {
             };
             let mut picture = egui::Rect::NOTHING;
             let output = ctx.run_ui(input, |ui| app.ui_preview_window(ui.ctx()));
-            let wanted = app.preview.as_ref().unwrap().picture.id();
+            let wanted = app
+                .preview
+                .as_ref()
+                .unwrap()
+                .picture
+                .as_ref()
+                .map(|(texture, _)| texture.id());
+            let Some(wanted) = wanted else { return picture };
             for shape in output.shapes {
                 let is_picture = matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == wanted);
                 if is_picture || shape.shape.texture_id() == wanted {
@@ -2346,6 +2540,7 @@ mod tests {
             }
             picture
         };
+        wait_for_picture(&mut app, &ctx);
         for _ in 0..3 {
             frame(&mut app, Vec::new());
         }
@@ -2585,18 +2780,77 @@ mod tests {
         );
     }
 
+    fn wait_for_picture(app: &mut App, ctx: &egui::Context) {
+        let started = Instant::now();
+        while app.preview.as_ref().unwrap().target.is_some() {
+            assert!(started.elapsed().as_secs() < 20, "no picture: {:?}", app.log_lines);
+            assert_eq!(app.preview.as_mut().unwrap().advance(ctx), None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn moving_through_the_video_leaves_the_sync_alone() {
+        let dir = make_test_dir("playing");
+        let csv_path = dir.join("dive.csv");
+        std::fs::write(&csv_path, "sample time (min),sample depth (m)\n0:00,1.0\n1:00,2.0\n").unwrap();
+        let clip = synth_clip(&dir, "a.mp4", 3, 10);
+        let mut app = app_with(&csv_path, &[(&clip, "0:10")]);
+        let ctx = egui::Context::default();
+        app.render_preview(0, PreviewPurpose::Sync, &ctx);
+        wait_for_picture(&mut app, &ctx);
+        let synced = app.entries[0].placement;
+        let shown = |app: &App| app.preview.as_ref().unwrap().picture.as_ref().unwrap().1;
+
+        // Far ahead, a bit further, and back.
+        for (second, text) in [(2.0, "00:12"), (2.5, "00:12.5"), (1.0, "00:11"), (0.0, "0:10")] {
+            app.show_second(second, &ctx);
+            wait_for_picture(&mut app, &ctx);
+            assert!((shown(&app) - second).abs() < 0.051, "{second}: {}", shown(&app));
+            assert_eq!(app.preview.as_ref().unwrap().csv_sync_edit, text);
+            assert_eq!(app.entries[0].placement, synced);
+        }
+
+        // In real time, and stopping where it's paused.
+        app.play_preview(&ctx);
+        let started = Instant::now();
+        while app.preview.as_ref().unwrap().position < 1.0 {
+            app.preview.as_mut().unwrap().advance(&ctx);
+            assert!(started.elapsed().as_secs() < 20);
+        }
+        assert!(started.elapsed().as_secs_f64() > 0.9, "{:?}", started.elapsed());
+        app.pause_preview();
+        let position = app.preview.as_ref().unwrap().position;
+        assert_eq!(shown(&app), position);
+        app.preview.as_mut().unwrap().advance(&ctx);
+        assert_eq!(shown(&app), position);
+        assert_eq!(app.entries[0].placement, synced);
+        assert_eq!(app.entries[0].video_sync_sec, 0.0);
+
+        // To the end, where it stops, and from there once more.
+        app.play_preview(&ctx);
+        while app.preview.as_ref().unwrap().playing.is_some() {
+            app.preview.as_mut().unwrap().advance(&ctx);
+            assert!(started.elapsed().as_secs() < 20);
+        }
+        assert!(shown(&app) > 2.85, "{}", shown(&app));
+        app.play_preview(&ctx);
+        wait_for_picture(&mut app, &ctx);
+        assert!(shown(&app) < 0.5, "{}", shown(&app));
+    }
+
     #[test]
     fn scrubbing_stays_inside_the_clip() {
         // Ordinary steps in both directions.
-        assert_eq!(scrubbed_video_sync(10.0, 5.0, 60.0), 15.0);
-        assert_eq!(scrubbed_video_sync(10.0, -5.0, 60.0), 5.0);
+        assert_eq!(scrubbed_position(10.0, 5.0, 60.0), 15.0);
+        assert_eq!(scrubbed_position(10.0, -5.0, 60.0), 5.0);
         // Never before the first frame...
-        assert_eq!(scrubbed_video_sync(2.0, -60.0, 60.0), 0.0);
+        assert_eq!(scrubbed_position(2.0, -60.0, 60.0), 0.0);
         // ...and never past the last one, where the seek would decode nothing.
-        assert_eq!(scrubbed_video_sync(59.0, 60.0, 60.0), 59.95);
+        assert_eq!(scrubbed_position(59.0, 60.0, 60.0), 59.95);
         // No duration reported: only the lower bound can be enforced.
-        assert_eq!(scrubbed_video_sync(10.0, 600.0, 0.0), 610.0);
-        assert_eq!(scrubbed_video_sync(10.0, -600.0, 0.0), 0.0);
+        assert_eq!(scrubbed_position(10.0, 600.0, 0.0), 610.0);
+        assert_eq!(scrubbed_position(10.0, -600.0, 0.0), 0.0);
     }
 
     /// Exercises the exact function `start_processing` spawns on its

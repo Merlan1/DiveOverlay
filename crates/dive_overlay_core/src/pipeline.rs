@@ -7,8 +7,6 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use image::RgbImage;
-
 use crate::error::CoreError;
 use crate::ffprobe::{probe_video, ColorTags, Rotation, VideoInfo};
 use crate::model::{ClipJob, DiveSample, Field, DEFAULT_FIELDS};
@@ -1317,65 +1315,12 @@ pub fn process_clip_subtitles(
     Ok(true)
 }
 
-/// Extracts a single frame at `second` for sync preview, mirroring the
-/// original's two-tier seek: a fast input-side `-ss` first, falling back to
-/// a frame-accurate output-side `-ss` if that yields nothing.
-pub fn extract_frame_at(video_path: &Path, second: f64, rotation: Option<Rotation>) -> Result<RgbImage, CoreError> {
-    let info = probe_video(video_path)?.rotated(rotation);
-    if info.width == 0 || info.height == 0 {
-        return Err(CoreError::Ffprobe(format!(
-            "Could not determine video resolution: {}",
-            video_path.display()
-        )));
-    }
-    let frame_size = info.width as usize * info.height as usize * 3;
-    let second = second.max(0.0);
-    let seek_arg = format!("{second}");
-
-    let try_decode = |input_side_seek: bool| -> Result<Option<Vec<u8>>, CoreError> {
-        let mut cmd = command("ffmpeg");
-        cmd.args(["-nostdin", "-v", "error"]);
-        if rotation.is_some() {
-            cmd.arg("-noautorotate");
-        }
-        if input_side_seek {
-            cmd.args(["-ss", &seek_arg]);
-        }
-        cmd.arg("-i").arg(video_path);
-        if !input_side_seek {
-            cmd.args(["-ss", &seek_arg]);
-        }
-        if let Some(turn) = rotation.and_then(Rotation::filter) {
-            cmd.args(["-vf", turn]);
-        }
-        cmd.args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
-
-        let output = cmd
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| CoreError::Ffmpeg(format!("Failed to start ffmpeg: {e}")))?;
-
-        if output.stdout.len() >= frame_size {
-            Ok(Some(output.stdout))
-        } else {
-            Ok(None)
-        }
-    };
-
-    let bytes = match try_decode(true)? {
-        Some(bytes) => bytes,
-        None => try_decode(false)?
-            .ok_or_else(|| CoreError::Ffmpeg("Could not read a frame at the sync point".to_string()))?,
-    };
-
-    RgbImage::from_raw(info.width, info.height, bytes[..frame_size].to_vec())
-        .ok_or_else(|| CoreError::Ffmpeg("Invalid frame size".to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ffprobe::ROTATIONS;
+    use crate::player::extract_frame_at;
+    use image::RgbImage;
     use std::path::PathBuf;
     use std::process::Command;
 

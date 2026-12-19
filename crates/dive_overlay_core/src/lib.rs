@@ -11,6 +11,7 @@ pub mod merge;
 pub mod model;
 pub mod overlay;
 pub mod pipeline;
+pub mod player;
 pub mod project;
 pub mod settings;
 pub mod subtitle;
@@ -38,7 +39,7 @@ pub fn version() -> &'static str {
     })
 }
 
-/// Re-exported so frontends can hold a decoded frame (from `extract_frame_at`)
+/// Re-exported so frontends can hold a decoded frame (from `player`)
 /// without depending on `image` themselves -- and, more importantly, without
 /// risking a second copy of the crate at a different version, which would make
 /// that frame a different type than the drawing functions accept.
