@@ -1,4 +1,4 @@
-# Notes on the `ai/issue-sprint` branch
+# Notes on the issue sprint of December 2026
 
 What was added beyond the issues, what was decided along the way, and what still needs a person. Delete this file once it's settled.
 
@@ -21,11 +21,11 @@ Part of other commits, so not revertible by themselves: saved layouts under a na
 - **A collapsible settings panel.** The top of the window has grown to ten rows.
 - **Playing the preview.** It shows single pictures. The overlay is its own layer now, so playing a low resolution version is within reach.
 - **Reading the gas from CSV files.** Only UDDF and Subsurface files provide it so far.
-- **The web app.** This branch is based on `main`, so `experimental/webapp` has none of this. Merging needs work there: `draw_overlay` and `draw_depth_graph` have become `draw`, and `ProcessingOptions` has changed.
+- **The web app.** `experimental/webapp` has none of this yet. Merging needs work there: `draw_overlay` and `draw_depth_graph` have become `draw`, and `ProcessingOptions` has changed.
 
 ## Decisions to check
 
-- **#29:** CI only runs format, Clippy and the tests. Windows and Linux builds and releases from tags were written, then taken out again on request; they're in commit `9b61edf`. The update check stays on GitHub, as users can't reach the private Forgejo.
+- **#29:** Forgejo's CI only runs format, Clippy and the tests. Windows and Linux builds and releases from tags were written, then taken out again on request; they're in commit `d1a2602`. The beta on GitHub is built by `.github/workflows/beta.yml`. The update check stays on GitHub, as users can't reach the private Forgejo.
 - **#37:** the transparent video has no sound, and clips of different sizes can't be combined in that mode.
 - **#40:** built, although the gain is small: 16% less time at 5.3K with HEVC, 5% at 1080p and 3% at 4K, all with NVENC. Nothing with software encoders.
 - **#41:** not built, see below.
