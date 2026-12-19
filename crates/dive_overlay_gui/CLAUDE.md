@@ -1,0 +1,13 @@
+# GUI architecture (`src/main.rs`)
+
+Single `App` struct driving an egui immediate-mode UI. `run_worker` takes one `WorkerConfig` struct rather than positional arguments — keep new settings inside it.
+
+`App::update_clips` is the one place clips' `placement` (dive and sync) is recomputed, via `dives::place_clips`; call it after any change to the logs, the clips or their sync fields. `ClipEntry::csv_sync_mmss` is empty unless the user synced that clip by hand. `plan_dives` and `run_worker` are thin wrappers around core's `batch::plan_runs` and `batch::process_runs`. `App::logs` has one entry per *dive*, so a CSV can own several; `reload_logs` must keep their order because clips refer to them by index.
+
+The settings area is kept small on purpose: what most people need is in `ui_overlay_settings` and `ui_output_settings`, everything else belongs in `ui_more_settings`.
+
+All settings live in `App::settings` (core's `Settings`), which eframe stores between sessions; saved layouts are stored separately, so "Reset settings" keeps them.
+
+`PreviewState` serves two windows, one at a time, told apart by `PreviewPurpose`: "Sync preview" (scrubbing and the sync point, overlay shown but fixed) and "Arrange overlay" (the layout editor). Layout settings appear only in the latter. The preview draws the picture and the overlay as separate textures. The picture comes from core's `Player`, which must never be waited for on the UI thread: `PreviewState::advance` takes what is due each UI frame. `PreviewState::position` is only where the user is looking; a clip's sync changes when a dive time is entered there, never by moving or playing. The overlay's tiles are computed every UI frame through `OverlayCache::tiles` and uploaded only if `Tile::rendering` changed, so every setting applies at once and dragging is cheap. `edit_layout` turns the pointer into `Element::move_to`/`resize` calls; don't put layout arithmetic there. The CSV sync field edits a buffer (`csv_sync_edit`) and writes back to the clip only once the value parses, so half-typed input like `1:` doesn't clobber it. The test `the_overlay_is_edited_by_dragging_it` drives all this with simulated input.
+
+Long-running work (video processing, GitHub update check) runs on background `std::thread::spawn` threads that communicate back via `mpsc` channels (`WorkerEvent::{Log,Progress,Fps,Encoder,Done}` for processing, a separate channel for `update_check::UpdateStatus`), with `ctx.request_repaint()` used to wake the UI thread. Cancellation goes through a shared `Arc<AtomicBool>` cancel flag threaded down into `dive_overlay_core::pipeline`.
