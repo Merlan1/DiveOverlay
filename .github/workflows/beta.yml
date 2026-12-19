@@ -53,6 +53,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Every commit and tag, for the changelog.
+          fetch-depth: 0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         env:
@@ -72,6 +75,22 @@ jobs:
 
           Needs \`ffmpeg\` and \`ffprobe\` on the PATH, see the [README](https://github.com/$GITHUB_REPOSITORY#readme). When reporting a problem, please include the version from the window title or \`--version\`.
           NOTES
+          # What's new since the last full release, by the type of commit. The
+          # others (ci, docs, ...) make no difference to users.
+          since=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          section() {
+            local changes
+            changes=$(git log --no-merges --format=%s "$since..$GITHUB_SHA" |
+              sed -nE "s/^$2(\([^)]*\))?!?: *(.)/- \U\2/p")
+            if [ -n "$changes" ]; then printf '\n### %s\n\n%s\n' "$1" "$changes"; fi
+          }
+          {
+            printf '\n## Changes since %s\n' "$since"
+            section New feat
+            section Fixed fix
+            section Faster perf
+            printf '\n[All changes](https://github.com/%s/compare/%s...beta)\n' "$GITHUB_REPOSITORY" "$since"
+          } >> notes.md
           if gh release view beta > /dev/null 2>&1; then
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" -f sha="$GITHUB_SHA" -F force=true
             gh release edit beta --prerelease --notes-file notes.md
