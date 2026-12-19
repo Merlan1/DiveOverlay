@@ -430,3 +430,40 @@ fn renders_a_project_with_its_own_settings() {
     let (ok, _, stderr) = run(&[], &[("--project", &project)]);
     assert!(!ok && stderr.contains("Video not found"), "{stderr}");
 }
+
+#[test]
+fn only_the_named_clip_is_rotated() {
+    let dir = make_dir("rotation");
+    let csv = write_csv(&dir);
+    let upright = synth_clip(&dir, "upright.mp4", 1, 5);
+    let turned = ["a.mp4", "b.mp4"].map(|name| {
+        let status = StdCommand::new("ffmpeg")
+            .args(["-y", "-display_rotation", "90", "-i"])
+            .arg(&upright)
+            .args(["-c", "copy"])
+            .arg(dir.join(name))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        dir.join(name)
+    });
+    let render = |rotate: &str| {
+        let mut cmd = Command::cargo_bin("dive_overlay_cli").unwrap();
+        cmd.arg("--csv").arg(&csv).args(["--rotate", rotate]);
+        for clip in &turned {
+            cmd.args(["--clip", &format!("{}|0|0:00", clip.display())]);
+        }
+        cmd.assert()
+    };
+    let width = |name: &str| {
+        let info = dive_overlay_core::ffprobe::probe_video(&dir.join(name)).unwrap();
+        info.width
+    };
+    render("B.mp4=original").success();
+    assert_eq!((width("a_overlay.mp4"), width("b_overlay.mp4")), (120, 160));
+    render("all=180").success();
+    assert_eq!((width("a_overlay.mp4"), width("b_overlay.mp4")), (160, 160));
+    render("a.mp4=45").failure();
+    let refused = render("c.mp4=180").failure();
+    assert!(String::from_utf8_lossy(&refused.get_output().stderr).contains("c.mp4 isn't one of the videos"));
+}

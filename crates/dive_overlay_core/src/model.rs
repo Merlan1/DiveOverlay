@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 
+use crate::ffprobe::Rotation;
 use crate::units::UnitSystem;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -84,6 +85,8 @@ pub struct ClipJob {
     pub output_path: PathBuf,
     pub dive_start_sec: f64,
     pub video_start_utc: Option<DateTime<Utc>>,
+    /// How to turn the recorded picture. `None` does what the file says.
+    pub rotation: Option<Rotation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +98,8 @@ pub enum Field {
     Hr,
     /// The deepest point so far.
     MaxDepth,
+    /// The average depth so far.
+    MeanDepth,
     /// How fast the diver goes up or down.
     Rate,
     Deco,
@@ -102,15 +107,25 @@ pub enum Field {
 }
 
 /// Sorted to match the original Python's `sorted(allowed)` in error messages.
-pub const ALLOWED_FIELD_NAMES: [&str; 9] = [
-    "deco", "depth", "gas", "hr", "maxdepth", "pressure", "rate", "temp", "time",
+pub const ALLOWED_FIELD_NAMES: [&str; 10] = [
+    "deco",
+    "depth",
+    "gas",
+    "hr",
+    "maxdepth",
+    "meandepth",
+    "pressure",
+    "rate",
+    "temp",
+    "time",
 ];
 
 /// Every field, in display order.
-pub const FIELDS: [Field; 9] = [
+pub const FIELDS: [Field; 10] = [
     Field::Time,
     Field::Depth,
     Field::MaxDepth,
+    Field::MeanDepth,
     Field::Rate,
     Field::Temp,
     Field::Pressure,
@@ -131,6 +146,7 @@ impl Field {
             "pressure" => Some(Field::Pressure),
             "hr" => Some(Field::Hr),
             "maxdepth" => Some(Field::MaxDepth),
+            "meandepth" => Some(Field::MeanDepth),
             "rate" => Some(Field::Rate),
             "deco" => Some(Field::Deco),
             "gas" => Some(Field::Gas),
@@ -146,7 +162,8 @@ impl Field {
             Field::Temp => "Temperature",
             Field::Pressure => "Tank pressure",
             Field::Hr => "Heart rate",
-            Field::MaxDepth => "Max depth",
+            Field::MaxDepth => "Max depth so far",
+            Field::MeanDepth => "Mean depth so far",
             Field::Rate => "Ascent rate",
             Field::Deco => "NDL / deco",
             Field::Gas => "Gas",
@@ -161,6 +178,7 @@ impl Field {
             Field::Pressure => "pressure",
             Field::Hr => "hr",
             Field::MaxDepth => "maxdepth",
+            Field::MeanDepth => "meandepth",
             Field::Rate => "rate",
             Field::Deco => "deco",
             Field::Gas => "gas",
@@ -173,7 +191,7 @@ impl Field {
 /// `overlay.rs`, so both paths read the same underlying number.
 pub fn field_raw_value(sample: &DiveSample, field: Field) -> Option<f64> {
     match field {
-        Field::Time | Field::MaxDepth | Field::Rate | Field::Deco | Field::Gas => None,
+        Field::Time | Field::MaxDepth | Field::MeanDepth | Field::Rate | Field::Deco | Field::Gas => None,
         Field::Depth => sample.depth_m,
         Field::Temp => sample.temp_c,
         Field::Pressure => sample.pressure_bar,
@@ -190,6 +208,10 @@ pub fn format_field_value(field: Field, value: f64, units: UnitSystem) -> Option
         Field::MaxDepth => {
             let (depth, unit) = units.depth(value);
             Some(format!("Max: {depth} {unit}"))
+        }
+        Field::MeanDepth => {
+            let (depth, unit) = units.depth(value);
+            Some(format!("Mean: {depth} {unit}"))
         }
         Field::Rate => Some(units.rate(value)),
         Field::Depth => {

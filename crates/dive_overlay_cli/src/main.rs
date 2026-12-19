@@ -16,6 +16,7 @@ use dive_overlay_core::csv_data::{
 };
 use dive_overlay_core::dives::{place_clips, ClipSync, DiveLog, DiveSpan};
 use dive_overlay_core::ffprobe::ensure_ffmpeg_available;
+use dive_overlay_core::ffprobe::Rotation;
 use dive_overlay_core::layout::{Element, Layout, Position, POSITIONS};
 use dive_overlay_core::overlay::{GraphStyle, Look};
 use dive_overlay_core::pipeline::{Codec, Excerpt, OutputMode, OutputResolution, Preset, ProcessingOptions, Quality};
@@ -39,7 +40,7 @@ struct Args {
     /// Renders a project saved in the GUI, with the settings in it. Only
     /// --dry-run and --test can be added
     #[arg(long, value_name = "FILE", conflicts_with_all = [
-        "csv", "dive", "folder", "video", "output", "video_sync_sec", "csv_sync_mmss", "fields", "column_map", "units", "codec", "preset", "quality", "hw_accel", "resolution", "show_graph", "info_position", "info_size", "info_opacity", "graph_position", "graph_size", "graph_opacity", "graph_style", "interpolate", "mode", "auto_sync", "base_clip", "clip", "merge_output"
+        "csv", "dive", "folder", "video", "output", "video_sync_sec", "csv_sync_mmss", "fields", "column_map", "units", "codec", "preset", "quality", "hw_accel", "resolution", "show_graph", "info_position", "info_size", "info_opacity", "graph_position", "graph_size", "graph_opacity", "graph_style", "interpolate", "rotate", "mode", "auto_sync", "base_clip", "clip", "merge_output"
     ])]
     project: Option<PathBuf>,
 
@@ -156,6 +157,13 @@ struct Args {
     #[arg(long)]
     interpolate: bool,
 
+    /// Turns a video, as VIDEO=ROTATION: a file name or "all", and original
+    /// (as recorded), 90cw (clockwise), 90ccw or 180. Without it, what the
+    /// camera noted counts, which is often wrong under water. Can be used
+    /// multiple times
+    #[arg(long, value_name = "VIDEO=ROTATION")]
+    rotate: Vec<String>,
+
     /// Output mode: overlay (burned into pixels), subtitles (soft
     /// subtitle track, toggleable on/off in the player, instead of overlay) or
     /// transparent (the overlay without the video, as ProRes 4444 in a .mov
@@ -222,6 +230,7 @@ fn build_jobs(args: &Args) -> Result<Vec<ClipJob>> {
         // the job needs: the dive time at the clip's first frame.
         dive_start_sec: csv_sync_sec - args.video_sync_sec,
         video_start_utc: None,
+        rotation: None,
     }])
 }
 
@@ -679,7 +688,7 @@ fn plan_from_flags(args: &Args) -> Result<(Vec<DiveRun>, ProcessingOptions)> {
         },
         _ => None,
     };
-    let runs = match single {
+    let mut runs = match single {
         Some((csv, samples)) => {
             let log = DiveLog {
                 label: None,
@@ -691,6 +700,31 @@ fn plan_from_flags(args: &Args) -> Result<(Vec<DiveRun>, ProcessingOptions)> {
         }
         None => plan_several_dives(args, jobs)?,
     };
+    rotate(&args.rotate, &mut runs)?;
 
     Ok((runs, options))
+}
+
+fn rotate(wishes: &[String], runs: &mut [DiveRun]) -> Result<()> {
+    for wish in wishes {
+        let (video, rotation) = wish
+            .rsplit_once('=')
+            .and_then(|(video, rotation)| Some((video, Rotation::parse(rotation)?)))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Invalid --rotate value: {wish} (expected: VIDEO=original, VIDEO=90cw, VIDEO=90ccw or VIDEO=180)"
+                )
+            })?;
+        let mut found = false;
+        for job in runs.iter_mut().flat_map(|run| &mut run.jobs) {
+            let name = file_label(&job.video_path);
+            if video == "all" || name.eq_ignore_ascii_case(video) || job.video_path == Path::new(video) {
+                (job.rotation, found) = (Some(rotation), true);
+            }
+        }
+        if !found {
+            bail!("--rotate: {video} isn't one of the videos to process");
+        }
+    }
+    Ok(())
 }

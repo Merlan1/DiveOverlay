@@ -44,6 +44,7 @@ pub fn parse_clip_spec(spec: &str) -> Result<ClipJob, CoreError> {
         // only what they mean together.
         dive_start_sec: csv_sync_sec - video_sync_sec,
         video_start_utc: None,
+        rotation: None,
     })
 }
 
@@ -294,6 +295,7 @@ mod tests {
             output_path: derive_output_path(video, None),
             dive_start_sec,
             video_start_utc: None,
+            rotation: None,
         }
     }
 

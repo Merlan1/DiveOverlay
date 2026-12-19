@@ -129,7 +129,7 @@ pub(crate) fn process_clip_transparent(
         return Err(CoreError::VideoNotFound(job.video_path.clone()));
     }
     ensure_output_differs_from_input(&job.video_path, &job.output_path)?;
-    let info = probe_video(&job.video_path)?;
+    let info = probe_video(&job.video_path)?.rotated(job.rotation);
     if info.width == 0 || info.height == 0 {
         return Err(CoreError::Ffprobe(format!(
             "Could not determine video resolution: {}",
@@ -157,6 +157,7 @@ pub(crate) fn process_clip_transparent(
 
     let mut canvas = Canvas::new(size.0, size.1);
     let mut cache = OverlayCache::new();
+    cache.fix_info_width(&options.fields, samples, times, options.look.units);
     let mut on_canvas = [None, None];
     let mut done = 0;
     let mut written = Ok(());
@@ -282,6 +283,7 @@ mod tests {
             output_path: dir.join("clip_overlay.mov"),
             dive_start_sec: 2.0,
             video_start_utc: None,
+            rotation: None,
         };
         let mut options = ProcessingOptions {
             mode: OutputMode::Transparent,
@@ -318,6 +320,7 @@ mod tests {
             style: GraphStyle::Dot,
         };
         let mut cache = OverlayCache::new();
+        cache.fix_info_width(&options.fields, &samples, &times, options.look.units);
         let mut expected = Canvas::new(640, 360);
         for tile in cache
             .tiles(&lines, Some(graph), &options.look, (640, 360))

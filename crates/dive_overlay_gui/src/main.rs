@@ -16,7 +16,7 @@ use dive_overlay_core::csv_data::{
     format_duration, format_signed_duration_precise, parse_column_map, parse_duration_to_seconds,
 };
 use dive_overlay_core::dives::{place_clips, ClipPlacement, ClipSync, DiveLog, DiveSpan};
-use dive_overlay_core::ffprobe::probe_video;
+use dive_overlay_core::ffprobe::{probe_video, Rotation, ROTATIONS};
 use dive_overlay_core::import::LOG_EXTENSIONS;
 use dive_overlay_core::layout::{Area, Corner, Element, Layout, Position, SnapLines, CORNERS, POSITIONS};
 use dive_overlay_core::model::FIELDS;
@@ -75,9 +75,17 @@ struct ClipEntry {
     /// Which dive the clip belongs to and where in it, kept up to date by
     /// `App::update_clips`. `placement.dive` indexes `App::logs`.
     placement: ClipPlacement,
+    /// What the camera noted.
+    noted_rotation: Rotation,
+    /// What the user chose instead.
+    rotation: Option<Rotation>,
 }
 
 impl ClipEntry {
+    fn shown_rotation(&self) -> Rotation {
+        self.rotation.unwrap_or(self.noted_rotation)
+    }
+
     /// Dive time of the frame at `video_sync_sec`. An unsynced clip is shown
     /// as if the dive began with it.
     fn preview_dive_sec(&self) -> f64 {
@@ -132,8 +140,8 @@ impl ClipDialogState {
         }
     }
 
-    /// The edited clip, still without a placement: that depends on the file,
-    /// which may have changed.
+    /// The edited clip, still without a placement and rotation: they depend on
+    /// the file, which may have changed.
     fn validate(&self) -> Result<ClipEntry, String> {
         let video = self.video.trim();
         if video.is_empty() {
@@ -158,6 +166,8 @@ impl ClipDialogState {
             csv_sync_mmss: self.csv_sync.trim().to_string(),
             output_path: PathBuf::from(output),
             placement: ClipPlacement::default(),
+            noted_rotation: Rotation::Original,
+            rotation: None,
         })
     }
 }
@@ -449,17 +459,6 @@ impl App {
                     self.save_project(&file);
                 }
             }
-            let button = ui.add_enabled(
-                self.settings != Settings::default(),
-                egui::Button::new("Reset settings"),
-            );
-            if button
-                .on_hover_text("Sets everything below back to how it was at first. Logs and clips stay.")
-                .clicked()
-            {
-                self.settings = Settings::default();
-                self.reload_logs();
-            }
         });
         ui.horizontal(|ui| {
             ui.label("Dive logs:");
@@ -469,36 +468,56 @@ impl App {
                     self.add_logs(paths);
                 }
             }
-            ui.checkbox(&mut self.settings.options.interpolate, "Interpolate between samples");
         });
         self.ui_log_list(ui);
-        ui.horizontal(|ui| {
-            ui.label("Column mapping (e.g. time=TIME,depth=Depth):");
-            // On leaving the field, not per keystroke: half a mapping would
-            // make every log unreadable for a moment.
-            if ui.text_edit_singleline(&mut self.settings.column_map).lost_focus() {
-                self.reload_logs();
+        let arrange = self.ui_overlay_settings(ui);
+        self.ui_output_settings(ui);
+        egui::CollapsingHeader::new("More settings").show(ui, |ui| self.ui_more_settings(ui));
+        match self.settings.options.mode {
+            OutputMode::Overlay => {}
+            OutputMode::Subtitles => {
+                ui.label("Note: subtitle mode copies video/audio losslessly and additionally writes a .srt file next to the output.");
             }
-        });
+            OutputMode::Transparent => {
+                ui.label("Note: writes only the overlay, as a ProRes 4444 .mov file with a transparent background and no sound. Put it on a track above the clip in your editing program.");
+            }
+        }
+        if !self.encoder_info.is_empty() {
+            ui.label(format!("Encoder: {}", self.encoder_info));
+        }
+        if let Some(clip) = arrange {
+            self.render_preview(clip, PreviewPurpose::Arrange, ui.ctx());
+        }
+    }
+
+    /// What the overlay shows. Returns the clip to arrange it on if the user
+    /// asked for that.
+    fn ui_overlay_settings(&mut self, ui: &mut egui::Ui) -> Option<usize> {
         let clip_to_arrange_on = self.clip_to_arrange_on();
         let options = &mut self.settings.options;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Show:");
-            for field in FIELDS {
-                let mut shown = options.fields.contains(&field);
-                if ui.checkbox(&mut shown, field.label()).changed() {
-                    options.fields = FIELDS
-                        .into_iter()
-                        .filter(|other| {
-                            if *other == field {
-                                shown
-                            } else {
-                                options.fields.contains(other)
-                            }
-                        })
-                        .collect();
-                }
-            }
+        let mut arrange = false;
+        ui.horizontal(|ui| {
+            ui.label("Values:");
+            let names: Vec<&str> = options.fields.iter().map(|field| field.label()).collect();
+            egui::ComboBox::from_id_salt("fields")
+                .selected_text(format!("{} of {} shown", names.len(), FIELDS.len()))
+                // Stays open, as one usually wants to change several.
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .height(400.0)
+                .show_ui(ui, |ui| {
+                    for field in FIELDS {
+                        let mut shown = options.fields.contains(&field);
+                        if ui.checkbox(&mut shown, field.label()).changed() {
+                            let others = std::mem::take(&mut options.fields);
+                            options.fields = FIELDS
+                                .into_iter()
+                                .filter(|other| if *other == field { shown } else { others.contains(other) })
+                                .collect();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(names.join(", "));
             egui::ComboBox::from_id_salt("units")
                 .selected_text(options.look.units.label())
                 .show_ui(ui, |ui| {
@@ -506,33 +525,19 @@ impl App {
                         ui.selectable_value(&mut options.look.units, units, units.label());
                     }
                 });
-        });
-        let mut arrange = false;
-        ui.horizontal(|ui| {
-            ui.label("Mode:");
-            egui::ComboBox::from_id_salt("mode")
-                .selected_text(options.mode.label())
-                .show_ui(ui, |ui| {
-                    for mode in OUTPUT_MODES {
-                        ui.selectable_value(&mut options.mode, mode, mode.label());
-                    }
-                });
-
             ui.add_enabled_ui(options.mode != OutputMode::Subtitles, |ui| {
-                let mut show_graph = options.graph.is_some();
-                if ui.checkbox(&mut show_graph, "Show depth profile").changed() {
-                    options.graph = show_graph.then_some(self.settings.graph_style);
-                }
-            });
-            ui.add_enabled_ui(options.mode != OutputMode::Subtitles && options.graph.is_some(), |ui| {
+                ui.label("Depth profile:");
                 egui::ComboBox::from_id_salt("graph_style_combo")
-                    .selected_text(self.settings.graph_style.label())
+                    .selected_text(options.graph.map_or("Off", |style| style.label()))
                     .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut options.graph, None, "Off");
                         for style in GRAPH_STYLES {
-                            ui.selectable_value(&mut self.settings.graph_style, style, style.label());
+                            ui.selectable_value(&mut options.graph, Some(style), style.label());
                         }
                     });
-                options.graph = options.graph.and(Some(self.settings.graph_style));
+                if let Some(style) = options.graph {
+                    self.settings.graph_style = style;
+                }
             });
             arrange = ui
                 .add_enabled(
@@ -547,12 +552,23 @@ impl App {
                 })
                 .clicked();
         });
-        let subtitle_mode = options.mode == OutputMode::Subtitles;
-        let picks_codec = options.mode == OutputMode::Overlay;
+        clip_to_arrange_on.filter(|_| arrange)
+    }
+
+    fn ui_output_settings(&mut self, ui: &mut egui::Ui) {
+        let options = &mut self.settings.options;
         ui.horizontal(|ui| {
+            ui.label("Mode:");
+            egui::ComboBox::from_id_salt("mode")
+                .selected_text(options.mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in OUTPUT_MODES {
+                        ui.selectable_value(&mut options.mode, mode, mode.label());
+                    }
+                });
             // Subtitle mode re-muxes losslessly, so there is nothing to
-            // resize -- greyed out for the same reason as codec and preset.
-            ui.add_enabled_ui(!subtitle_mode, |ui| {
+            // resize -- greyed out for the same reason as codec and quality.
+            ui.add_enabled_ui(options.mode != OutputMode::Subtitles, |ui| {
                 ui.label("Resolution:");
                 egui::ComboBox::from_id_salt("resolution")
                     .selected_text(options.resolution.label())
@@ -566,9 +582,7 @@ impl App {
             .on_hover_text(
                 "Downscales the output. Footage already at or below the chosen size is left untouched, and the aspect ratio is always preserved. Smaller frames encode much faster, and can bring a hardware encoder into range that the original resolution was too large for.",
             );
-        });
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(picks_codec, |ui| {
+            ui.add_enabled_ui(options.mode == OutputMode::Overlay, |ui| {
                 ui.label("Codec:");
                 egui::ComboBox::from_id_salt("codec")
                     .selected_text(options.codec.label())
@@ -587,39 +601,46 @@ impl App {
                             ui.selectable_value(&mut options.quality, quality, label);
                         }
                     });
+            });
+        });
+    }
 
-                let hw_applies = options.codec.supports_preset();
-                ui.add_enabled_ui(hw_applies, |ui| {
-                    ui.label("Preset:");
-                    egui::ComboBox::from_id_salt("preset")
-                        .selected_text(options.preset.as_str())
-                        .show_ui(ui, |ui| {
-                            for preset in PRESETS {
-                                ui.selectable_value(&mut options.preset, preset, preset.as_str());
-                            }
-                        });
-                });
+    /// What most people never need to change.
+    fn ui_more_settings(&mut self, ui: &mut egui::Ui) {
+        let options = &mut self.settings.options;
+        let picks_preset = options.mode == OutputMode::Overlay && options.codec.supports_preset();
+        ui.add_enabled_ui(picks_preset, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut options.hw_accel, "Hardware acceleration (if available)");
+                ui.label("Preset:");
+                egui::ComboBox::from_id_salt("preset")
+                    .selected_text(options.preset.as_str())
+                    .show_ui(ui, |ui| {
+                        for preset in PRESETS {
+                            ui.selectable_value(&mut options.preset, preset, preset.as_str());
+                        }
+                    });
             });
         });
+        ui.checkbox(&mut options.interpolate, "Interpolate between samples");
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(picks_codec, |ui| {
-                let hw_applies = options.codec.supports_preset();
-                ui.add_enabled_ui(hw_applies, |ui| {
-                    ui.checkbox(&mut options.hw_accel, "Hardware acceleration (if available)");
-                });
-            });
+            ui.label("Column mapping (e.g. time=TIME,depth=Depth):");
+            // On leaving the field, not per keystroke: half a mapping would
+            // make every log unreadable for a moment.
+            if ui.text_edit_singleline(&mut self.settings.column_map).lost_focus() {
+                self.reload_logs();
+            }
         });
-        if subtitle_mode {
-            ui.label("Note: subtitle mode copies video/audio losslessly and additionally writes a .srt file next to the output.");
-        }
-        if options.mode == OutputMode::Transparent {
-            ui.label("Note: writes only the overlay, as a ProRes 4444 .mov file with a transparent background and no sound. Put it on a track above the clip in your editing program.");
-        }
-        if !self.encoder_info.is_empty() {
-            ui.label(format!("Encoder: {}", self.encoder_info));
-        }
-        if let (true, Some(clip)) = (arrange, clip_to_arrange_on) {
-            self.render_preview(clip, PreviewPurpose::Arrange, ui.ctx());
+        let button = ui.add_enabled(
+            self.settings != Settings::default(),
+            egui::Button::new("Reset settings"),
+        );
+        if button
+            .on_hover_text("Sets every setting back to how it was at first. Logs and clips stay.")
+            .clicked()
+        {
+            self.settings = Settings::default();
+            self.reload_logs();
         }
     }
 
@@ -725,6 +746,7 @@ impl App {
                     video_sync_sec: clip.video_sync_sec,
                     dive_time: Some(clip.csv_sync_mmss.clone()).filter(|time| !time.is_empty()),
                     dive: clip.placement.dive_fixed.then_some(clip.placement.dive),
+                    rotation: clip.rotation,
                 })
                 .collect(),
         };
@@ -762,6 +784,8 @@ impl App {
                 csv_sync_mmss: saved.dive_time.unwrap_or_default(),
                 output_path: saved.output_path,
                 placement: clip.placement,
+                noted_rotation: clip.noted_rotation,
+                rotation: clip.rotation,
             })
             .collect();
         self.settings = project.settings;
@@ -947,7 +971,8 @@ impl App {
         ui.separator();
 
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.settings.merge, "Combine each dive's clips into one video");
+            ui.checkbox(&mut self.settings.merge, "Combine each dive's clips into one video")
+                .on_hover_text("Sorted by dive time, joined back-to-back with no filler for the gaps. Only the combined file is kept. With several dives, each gets its own file with the log's name appended.");
             ui.add_enabled_ui(self.settings.merge, |ui| {
                 ui.label("Output:");
                 ui.text_edit_singleline(&mut self.merge_output);
@@ -958,23 +983,18 @@ impl App {
                 }
             });
         });
-        if self.settings.merge {
-            ui.weak(
-                "Sorted by dive time, joined back-to-back with no filler for the gaps. Only the combined file is kept. With several dives, each gets its own file with the log's name appended.",
-            );
-        }
-
         if ui
             .checkbox(
                 &mut self.settings.auto_sync,
                 "Auto-sync the other clips from their recording times",
             )
+            .on_hover_text("Sync one clip by hand (Sync preview); the others follow from how much later they started recording, also on other dives if the logs have a date and time. If a dive is off, sync one of its clips by hand too.")
             .changed()
         {
             self.update_clips();
         }
-        if self.settings.auto_sync {
-            ui.weak("Sync one clip by hand (Sync preview); the others follow from how much later they started recording, also on other dives if the logs have a date and time. If a dive is off, sync one of its clips by hand too.");
+        if self.settings.auto_sync && self.entries.iter().all(|entry| entry.csv_sync_mmss.is_empty()) {
+            ui.weak("Sync one clip by hand (Sync preview); the others follow from it.");
         }
     }
 
@@ -1010,6 +1030,8 @@ impl App {
                 video_sync_sec: 0.0,
                 csv_sync_mmss: String::new(),
                 placement: clip.placement,
+                noted_rotation: clip.noted_rotation,
+                rotation: clip.rotation,
             });
             added += 1;
         }
@@ -1066,6 +1088,8 @@ impl App {
             place: String,
             outside: bool,
             csv_sync: String,
+            rotation: Rotation,
+            noted_rotation: Rotation,
             output: String,
         }
         let rows: Vec<Row> = self
@@ -1084,6 +1108,8 @@ impl App {
                     } else {
                         format!("{} at {:.2} s", e.csv_sync_mmss, e.video_sync_sec)
                     },
+                    rotation: e.shown_rotation(),
+                    noted_rotation: e.noted_rotation,
                     output: e.output_path.with_extension(extension).display().to_string(),
                 }
             })
@@ -1098,14 +1124,17 @@ impl App {
         let mut chosen_dive: Option<(usize, Option<usize>)> = None;
         let selected = self.selected;
         let mut clicked_index: Option<usize> = None;
+        let mut to_sync: Option<usize> = None;
 
+        let mut turned: Option<(usize, Rotation)> = None;
         egui_extras::TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .column(egui_extras::Column::initial(180.0))
             .column(egui_extras::Column::initial(140.0))
-            .column(egui_extras::Column::initial(210.0))
+            .column(egui_extras::Column::initial(185.0))
             .column(egui_extras::Column::initial(130.0))
+            .column(egui_extras::Column::initial(170.0))
             .column(egui_extras::Column::remainder())
             .header(20.0, |mut header| {
                 header.col(|ui| {
@@ -1119,6 +1148,9 @@ impl App {
                 });
                 header.col(|ui| {
                     ui.strong("Synced by hand");
+                });
+                header.col(|ui| {
+                    ui.strong("Rotation");
                 });
                 header.col(|ui| {
                     ui.strong("Output");
@@ -1149,17 +1181,29 @@ impl App {
                             }
                         });
                         row.col(|ui| {
+                            let mut text = egui::RichText::new(&entry.place);
                             if entry.outside {
-                                ui.colored_label(egui::Color32::from_rgb(184, 92, 0), &entry.place);
-                            } else {
-                                ui.label(&entry.place);
+                                text = text.color(egui::Color32::from_rgb(184, 92, 0));
+                            }
+                            // Not selectable, or a double click would select a word.
+                            let label = egui::Label::new(text).selectable(false).sense(egui::Sense::click());
+                            let response = ui.add(label).on_hover_text("Double-click to open the sync preview");
+                            if response.clicked() {
+                                clicked_index = Some(i);
+                            }
+                            if response.double_clicked() {
+                                to_sync = Some(i);
                             }
                         });
                         row.col(|ui| {
                             ui.label(&entry.csv_sync);
                         });
                         row.col(|ui| {
-                            ui.label(&entry.output);
+                            let chosen = ui_rotation(ui, i, entry.rotation, entry.noted_rotation);
+                            turned = chosen.map(|rotation| (i, rotation)).or(turned);
+                        });
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(&entry.output).truncate());
                         });
                     });
                 }
@@ -1168,8 +1212,24 @@ impl App {
         if let Some((index, dive)) = chosen_dive {
             self.choose_dive(index, dive);
         }
+        if let Some((index, rotation)) = turned {
+            let ctx = ui.ctx().clone();
+            self.rotate_clip(index, rotation, &ctx);
+        }
         if let Some(i) = clicked_index {
             self.selected = Some(i);
+        }
+        if let Some(i) = to_sync {
+            let ctx = ui.ctx().clone();
+            self.render_preview(i, PreviewPurpose::Sync, &ctx);
+        }
+    }
+
+    fn rotate_clip(&mut self, index: usize, rotation: Rotation, ctx: &egui::Context) {
+        let entry = &mut self.entries[index];
+        entry.rotation = Some(rotation).filter(|rotation| *rotation != entry.noted_rotation);
+        if self.preview.as_ref().is_some_and(|preview| preview.clip_index == index) {
+            self.refresh_preview_frame(ctx);
         }
     }
 
@@ -1254,14 +1314,18 @@ impl App {
                     // open; writing back into a shifted slot would edit the
                     // wrong clip, so a stale index just drops the edit.
                     if let Some(slot) = self.entries.get_mut(editing_index) {
-                        let placement = if slot.video_path == entry.video_path {
-                            slot.placement
+                        let (placement, noted_rotation, rotation) = if slot.video_path == entry.video_path {
+                            (slot.placement, slot.noted_rotation, slot.rotation)
                         } else {
-                            probe_video(&entry.video_path)
-                                .map(|info| info.new_placement())
-                                .unwrap_or_default()
+                            let clip = probe_clips(vec![entry.video_path.clone()]).remove(0);
+                            (clip.placement, clip.noted_rotation, clip.rotation)
                         };
-                        *slot = ClipEntry { placement, ..entry };
+                        *slot = ClipEntry {
+                            placement,
+                            noted_rotation,
+                            rotation,
+                            ..entry
+                        };
                     }
                     self.update_clips();
                 }
@@ -1295,6 +1359,7 @@ impl App {
         let mut scrub: Option<f64> = None;
         let mut reload = false;
         let mut csv_sync_edited = false;
+        let mut turned: Option<Rotation> = None;
         let mut open = true;
 
         egui::Window::new("Sync preview")
@@ -1311,6 +1376,10 @@ impl App {
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default(),
                     ));
+                    ui.horizontal(|ui| {
+                        ui.label("Rotation:");
+                        turned = ui_rotation(ui, usize::MAX, entry.shown_rotation(), entry.noted_rotation);
+                    });
                 }
 
                 ui.weak("1. Scrub to the frame where the dive computer is readable.");
@@ -1396,6 +1465,9 @@ impl App {
             return;
         }
 
+        if let Some(rotation) = turned {
+            self.rotate_clip(clip_index, rotation, ctx);
+        }
         if let Some(delta) = scrub {
             let duration = self.preview.as_ref().map(|p| p.duration_sec).unwrap_or(0.0);
             if let Some(entry) = self.entries.get_mut(clip_index) {
@@ -1456,8 +1528,9 @@ impl App {
         let idx = preview.clip_index;
         let Some(entry) = self.entries.get(idx) else { return };
         let (video_path, second) = (entry.video_path.clone(), entry.video_sync_sec);
+        let rotation = entry.rotation;
 
-        let frame = match extract_frame_at(&video_path, second) {
+        let frame = match extract_frame_at(&video_path, second, rotation) {
             Ok(frame) => frame,
             Err(e) => {
                 self.log_lines.push(format!("Preview failed: {e}"));
@@ -1509,6 +1582,7 @@ impl App {
             dive_sec,
             style,
         });
+        preview.overlay.fix_info_width(&options.fields, samples, times, units);
         let tiles = preview.overlay.tiles(&lines, graph, &options.look, preview.size);
 
         let painter = ui.painter_at(picture);
@@ -1586,7 +1660,7 @@ impl App {
             })?;
         let duration_sec = probe_video(&entry.video_path)?.duration_sec.unwrap_or(0.0);
 
-        let frame = extract_frame_at(&entry.video_path, entry.video_sync_sec)?;
+        let frame = extract_frame_at(&entry.video_path, entry.video_sync_sec, entry.rotation)?;
         Ok(PreviewState {
             purpose,
             clip_index: idx,
@@ -1774,12 +1848,33 @@ impl App {
                 video_path: entry.video_path.clone(),
                 output_path: entry.output_path.clone(),
                 placement: entry.placement,
+                noted_rotation: entry.noted_rotation,
+                rotation: entry.rotation,
             })
             .collect();
         let (dives, lines) = plan_runs(&self.logs, &clips, merge_output);
         self.log_lines.extend(lines);
         dives
     }
+}
+
+/// Returns the rotation if the user chose another one.
+fn ui_rotation(ui: &mut egui::Ui, salt: usize, shown: Rotation, noted: Rotation) -> Option<Rotation> {
+    let mut chosen = shown;
+    egui::ComboBox::from_id_salt(("rotation", salt))
+        .width(150.0)
+        .selected_text(shown.label())
+        .show_ui(ui, |ui| {
+            for rotation in ROTATIONS {
+                ui.selectable_value(&mut chosen, rotation, rotation.label());
+            }
+        })
+        .response
+        .on_hover_text(format!(
+            "How the recorded picture is turned. The camera noted: {}. Under water it often gets that wrong.",
+            noted.label()
+        ));
+    (chosen != shown).then_some(chosen)
 }
 
 fn load_picture(ctx: &egui::Context, frame: &RgbImage) -> egui::TextureHandle {
@@ -2181,6 +2276,7 @@ mod tests {
         let b = synth_clip(&dir, "b.mp4", 1, 5);
         let mut app = app_with(&csv_path, &[(&a, "0:10"), (&b, "")]);
         app.entries[0].video_sync_sec = 0.5;
+        app.entries[0].rotation = Some(Rotation::Half);
         app.choose_dive(1, None);
         app.update_clips();
         app.settings.options.interpolate = true;
@@ -2199,9 +2295,11 @@ mod tests {
             assert_eq!(read.csv_sync_mmss, saved.csv_sync_mmss);
             assert_eq!(read.video_sync_sec, saved.video_sync_sec);
             assert_eq!(read.placement, saved.placement);
+            assert_eq!(read.rotation, saved.rotation);
         }
         assert_eq!(other.entries[0].placement.sync.unwrap().dive_start_sec, 9.5);
         assert_eq!(other.entries[1].placement.dive, None, "the user said none");
+        assert_eq!(other.plan_dives(None)[0].jobs[0].rotation, Some(Rotation::Half));
 
         std::fs::remove_file(&b).unwrap();
         other.open_project(&file);
@@ -2350,6 +2448,98 @@ mod tests {
             rect.center() + egui::vec2(50.0, 50.0),
         );
         assert_eq!(app.settings.options.look.layout, before);
+    }
+
+    #[test]
+    fn settings_are_changed_through_the_menus() {
+        let ctx = egui::Context::default();
+
+        let dir = make_test_dir("menus");
+        let csv_path = dir.join("dive.csv");
+        std::fs::write(&csv_path, "sample time (min),sample depth (m)\n0:00,1.0\n1:00,2.0\n").unwrap();
+        let [plain, turned] = ["plain.mp4", "turned.mp4"].map(|name| synth_clip(&dir, name, 1, 5));
+        let mut app = app_with(&csv_path, &[(&plain, "0:10"), (&turned, "")]);
+        app.settings = Settings::default();
+        app.entries[1].noted_rotation = Rotation::Half;
+
+        let mut time = 0.0;
+        // Every text on screen with its position.
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                app.ui_general(ui);
+                app.ui_clip_table(ui);
+            });
+            let texts = output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.visual_bounding_rect().center())),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let mut click_times = |app: &mut App, wanted: &str, times: usize| {
+            frame(app, Vec::new());
+            let texts = frame(app, Vec::new());
+            let found: Vec<_> = texts.iter().filter(|(text, _)| text == wanted).collect();
+            assert_eq!(found.len(), 1, "{wanted} in {texts:?}");
+            let pos = found[0].1;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            for _ in 0..times {
+                frame(app, vec![button(true)]);
+                frame(app, vec![button(false)]);
+            }
+        };
+        let mut click = |app: &mut App, wanted: &str| click_times(app, wanted, 1);
+
+        // The list stays open for the second one.
+        click(&mut app, "5 of 10 shown");
+        click(&mut app, "Mean depth so far");
+        click(&mut app, "Heart rate");
+        use Field::*;
+        assert_eq!(app.settings.options.fields, [Time, Depth, MeanDepth, Temp, Pressure]);
+        click(&mut app, "Dive Data Overlay");
+
+        click(&mut app, "Off");
+        click(&mut app, GRAPH_STYLES[2].label());
+        assert_eq!(app.settings.options.graph, Some(GRAPH_STYLES[2]));
+
+        // Each clip starts with what its camera noted.
+        click(&mut app, Rotation::Half.label());
+        click(&mut app, Rotation::Counterclockwise.label());
+        let rotations = |app: &App| app.entries.iter().map(|e| e.rotation).collect::<Vec<_>>();
+        assert_eq!(rotations(&app), [None, Some(Rotation::Counterclockwise)]);
+        click(&mut app, Rotation::Counterclockwise.label());
+        click(&mut app, Rotation::Half.label());
+        assert_eq!(rotations(&app), [None, None]);
+
+        click(&mut app, "More settings");
+        // Until it has unfolded.
+        for _ in 0..5 {
+            click(&mut app, "Dive Data Overlay");
+        }
+        click(&mut app, "Interpolate between samples");
+        assert!(app.settings.options.interpolate);
+        click(&mut app, "Reset settings");
+        assert_eq!(app.settings, Settings::default());
+
+        let (place, _) = app.describe_clip(&app.entries[0]);
+        click_times(&mut app, &place, 1);
+        assert_eq!(app.selected, Some(0));
+        assert!(app.preview.is_none(), "one click only selects");
+        click_times(&mut app, &place, 2);
+        let preview = app.preview.as_ref().expect("opened by the double click");
+        assert!(preview.clip_index == 0 && preview.purpose == PreviewPurpose::Sync);
     }
 
     #[test]

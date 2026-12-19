@@ -14,7 +14,7 @@ use std::time::Instant;
 use crate::csv_data::{format_duration, format_signed_duration_precise, parse_column_map};
 use crate::dives::{ClipPlacement, DiveLog, DiveSpan};
 use crate::error::CoreError;
-use crate::ffprobe::probe_video;
+use crate::ffprobe::{probe_video, Rotation, VideoInfo};
 use crate::import::{is_dive_xml, LOG_EXTENSIONS};
 use crate::merge::{finish_merge, plan_merge, MergePlan};
 use crate::model::ClipJob;
@@ -128,6 +128,10 @@ pub struct BatchClip {
     pub video_path: PathBuf,
     pub output_path: PathBuf,
     pub placement: ClipPlacement,
+    /// What the camera noted.
+    pub noted_rotation: Rotation,
+    /// What the user chose instead.
+    pub rotation: Option<Rotation>,
 }
 
 /// Reads the clips' clocks and returns them in recording order, not placed
@@ -142,6 +146,8 @@ pub fn probe_clips(paths: Vec<PathBuf>) -> Vec<BatchClip> {
                 .and_then(|info| info.creation_time)
                 .map(|t| t.timestamp_millis());
             let clip = BatchClip {
+                noted_rotation: info.as_ref().map_or(Rotation::Original, VideoInfo::rotation),
+                rotation: None,
                 output_path: derive_output_path(&video_path, None),
                 placement: info.map(|info| info.new_placement()).unwrap_or_default(),
                 video_path,
@@ -233,6 +239,7 @@ pub fn plan_runs(logs: &[LogEntry], clips: &[BatchClip], merge_output: Option<&P
                 output_path: clip.output_path.with_extension("mp4"),
                 dive_start_sec: sync.dive_start_sec,
                 video_start_utc: None,
+                rotation: clip.rotation,
             });
         }
         if !jobs.is_empty() {

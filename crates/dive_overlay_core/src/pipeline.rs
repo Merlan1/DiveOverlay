@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use image::RgbImage;
 
 use crate::error::CoreError;
-use crate::ffprobe::{probe_video, ColorTags, VideoInfo};
+use crate::ffprobe::{probe_video, ColorTags, Rotation, VideoInfo};
 use crate::model::{ClipJob, DiveSample, Field, DEFAULT_FIELDS};
 use crate::overlay::{build_overlay_lines, draw_yuv, Graph, GraphStyle, Look, OverlayCache};
 use crate::subtitle::build_srt;
@@ -781,10 +781,14 @@ fn spawn_decoder(
     range: ColorRange,
     excerpt: Option<Excerpt>,
     hw_accel: bool,
+    rotation: Option<Rotation>,
 ) -> Result<DecodeProcess, CoreError> {
     let fps_arg = format!("{fps}");
     let mut cmd = command("ffmpeg");
     cmd.args(["-nostdin", "-v", "error"]);
+    if rotation.is_some() {
+        cmd.arg("-noautorotate");
+    }
     if hw_accel {
         // Falls back to software by itself where there's no such hardware.
         cmd.args(["-hwaccel", "auto"]);
@@ -795,8 +799,11 @@ fn spawn_decoder(
     cmd.arg("-i")
         .arg(video_path)
         .args(["-an", "-f", "rawvideo", "-pix_fmt", range.raw_pixel_format()]);
-    if let Some((width, height)) = scale_to {
-        cmd.args(["-vf", &format!("scale={width}:{height}")]);
+    let turn = rotation.and_then(Rotation::filter).map(str::to_string);
+    let scale = scale_to.map(|(width, height)| format!("scale={width}:{height}"));
+    let filters: Vec<String> = turn.into_iter().chain(scale).collect();
+    if !filters.is_empty() {
+        cmd.args(["-vf", &filters.join(",")]);
     }
     if let Some(excerpt) = excerpt {
         cmd.args(["-frames:v", &excerpt.frames(fps).to_string()]);
@@ -1029,7 +1036,7 @@ pub fn process_clip(
     }
     ensure_output_differs_from_input(&job.video_path, &job.output_path)?;
 
-    let info = probe_video(&job.video_path)?;
+    let info = probe_video(&job.video_path)?.rotated(job.rotation);
     if info.width == 0 || info.height == 0 {
         return Err(CoreError::Ffprobe(format!(
             "Could not determine video resolution: {}",
@@ -1059,7 +1066,15 @@ pub fn process_clip(
     let range = ColorRange::from_full_range_flag(info.full_range);
     let excerpt = options.excerpt.map(|excerpt| excerpt.within(&info)).transpose()?;
 
-    let mut decoder = spawn_decoder(&job.video_path, info.fps, scale_to, range, excerpt, options.hw_accel)?;
+    let mut decoder = spawn_decoder(
+        &job.video_path,
+        info.fps,
+        scale_to,
+        range,
+        excerpt,
+        options.hw_accel,
+        job.rotation,
+    )?;
     let mut encoder = spawn_encoder(
         &job.output_path,
         &job.video_path,
@@ -1084,6 +1099,7 @@ pub fn process_clip(
     let mut frame_idx: u64 = 0;
     let mut cancelled = false;
     let mut overlay_cache = OverlayCache::new();
+    overlay_cache.fix_info_width(&options.fields, samples, times, options.look.units);
     progress(0, total_estimate);
 
     // Reading, drawing and writing each wait for a different process most of
@@ -1241,6 +1257,10 @@ pub fn process_clip_subtitles(
 
     let mut cmd = command("ffmpeg");
     cmd.args(["-y", "-nostdin", "-v", "error"]);
+    if let Some(rotation) = job.rotation {
+        // Nothing is decoded here, so the player has to turn the picture.
+        cmd.args(["-display_rotation", &rotation.tag_deg().to_string()]);
+    }
     if let Some(excerpt) = excerpt {
         let (start, duration) = (excerpt.start_sec.to_string(), excerpt.duration_sec.to_string());
         cmd.args(["-ss", &start, "-t", &duration]);
@@ -1300,8 +1320,8 @@ pub fn process_clip_subtitles(
 /// Extracts a single frame at `second` for sync preview, mirroring the
 /// original's two-tier seek: a fast input-side `-ss` first, falling back to
 /// a frame-accurate output-side `-ss` if that yields nothing.
-pub fn extract_frame_at(video_path: &Path, second: f64) -> Result<RgbImage, CoreError> {
-    let info = probe_video(video_path)?;
+pub fn extract_frame_at(video_path: &Path, second: f64, rotation: Option<Rotation>) -> Result<RgbImage, CoreError> {
+    let info = probe_video(video_path)?.rotated(rotation);
     if info.width == 0 || info.height == 0 {
         return Err(CoreError::Ffprobe(format!(
             "Could not determine video resolution: {}",
@@ -1315,12 +1335,18 @@ pub fn extract_frame_at(video_path: &Path, second: f64) -> Result<RgbImage, Core
     let try_decode = |input_side_seek: bool| -> Result<Option<Vec<u8>>, CoreError> {
         let mut cmd = command("ffmpeg");
         cmd.args(["-nostdin", "-v", "error"]);
+        if rotation.is_some() {
+            cmd.arg("-noautorotate");
+        }
         if input_side_seek {
             cmd.args(["-ss", &seek_arg]);
         }
         cmd.arg("-i").arg(video_path);
         if !input_side_seek {
             cmd.args(["-ss", &seek_arg]);
+        }
+        if let Some(turn) = rotation.and_then(Rotation::filter) {
+            cmd.args(["-vf", turn]);
         }
         cmd.args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
 
@@ -1349,6 +1375,7 @@ pub fn extract_frame_at(video_path: &Path, second: f64) -> Result<RgbImage, Core
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffprobe::ROTATIONS;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -1388,6 +1415,7 @@ mod tests {
             output_path: clip.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
@@ -1421,6 +1449,7 @@ mod tests {
             output_path: output_dir,
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
@@ -1466,6 +1495,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let samples = vec![sample(0.0, 1.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
@@ -1493,6 +1523,58 @@ mod tests {
         );
     }
 
+    /// A chosen rotation replaces the file's, and gives the same picture in
+    /// the preview and in both modes as a file that says so itself.
+    #[test]
+    fn a_chosen_rotation_replaces_the_files_own() {
+        let dir = make_test_dir("chosen_rotation");
+        let plain = synth_clip(&dir, "plain.mp4", 1, 5);
+        let tagged = |rotation: Rotation| {
+            let path = dir.join(format!("{}.mp4", rotation.as_str()));
+            let status = Command::new("ffmpeg")
+                .args(["-y", "-display_rotation", &rotation.tag_deg().to_string(), "-i"])
+                .arg(&plain)
+                .args(["-c", "copy"])
+                .arg(&path)
+                .status();
+            assert!(status.unwrap().success());
+            path
+        };
+        let difference = |a: &RgbImage, b: &RgbImage| {
+            assert_eq!(a.dimensions(), b.dimensions());
+            let sum: u64 = a.iter().zip(b.iter()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            sum as f64 / a.len() as f64
+        };
+        let wrong = tagged(Rotation::Clockwise);
+        for rotation in ROTATIONS {
+            let path = tagged(rotation);
+            assert_eq!(probe_video(&path).unwrap().rotation(), rotation);
+            let wanted = extract_frame_at(&path, 0.4, None).unwrap();
+            assert!(difference(&extract_frame_at(&wrong, 0.4, Some(rotation)).unwrap(), &wanted) < 1.0);
+            for mode in [OutputMode::Overlay, OutputMode::Subtitles] {
+                let job = ClipJob {
+                    video_path: wrong.clone(),
+                    output_path: dir.join("out.mp4"),
+                    dive_start_sec: 0.0,
+                    video_start_utc: None,
+                    rotation: Some(rotation),
+                };
+                let mut options = ProcessingOptions {
+                    mode,
+                    ..Default::default()
+                };
+                // So small that it doesn't count as a difference.
+                options.look.layout.info.scale = 0.01;
+                let stop = Arc::new(AtomicBool::new(false));
+                let (samples, times) = (vec![sample(0.0, 1.0)], vec![0.0]);
+                assert!(process_clip(&job, &samples, &times, &options, &stop, |_, _| {}, |_| {}).unwrap());
+                let shown = extract_frame_at(&job.output_path, 0.4, None).unwrap();
+                let difference = difference(&shown, &wanted);
+                assert!(difference < 8.0, "{rotation:?} {mode:?}: {difference}");
+            }
+        }
+    }
+
     /// Variable-frame-rate input: the decoder must emit exactly
     /// `duration * fps` frames so the overlay clock and the muxed audio stay
     /// aligned instead of the video being squeezed and truncated.
@@ -1516,6 +1598,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let samples = vec![sample(0.0, 1.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
@@ -1573,6 +1656,7 @@ mod tests {
                 output_path: dir.join(format!("{name}_out.mp4")),
                 dive_start_sec: 0.0,
                 video_start_utc: None,
+                rotation: None,
             };
             let options = ProcessingOptions {
                 fields: vec![Field::Depth],
@@ -1695,6 +1779,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
@@ -1729,6 +1814,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let options = ProcessingOptions {
             fields: vec![Field::Depth],
@@ -1977,6 +2063,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let samples = vec![sample(0.0, 1.0), sample(1.0, 5.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
@@ -2046,6 +2133,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let samples = vec![sample(0.0, 1.0), sample(1.0, 5.0), sample(2.0, 3.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
@@ -2114,6 +2202,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let samples = vec![sample(0.0, 1.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
@@ -2154,6 +2243,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let samples = vec![sample(0.0, 1.0), sample(1.0, 5.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
@@ -2200,6 +2290,7 @@ mod tests {
             output_path: output.clone(),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         };
         let samples = vec![sample(0.0, 1.0), sample(1.0, 5.0), sample(2.0, 3.0)];
         let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
@@ -2245,7 +2336,7 @@ mod tests {
     fn extract_frame_at_matches_video_dimensions() {
         let dir = make_test_dir("extract_frame");
         let clip = synth_clip(&dir, "input.mp4", 2, 5);
-        let img = extract_frame_at(&clip, 0.5).unwrap();
+        let img = extract_frame_at(&clip, 0.5, None).unwrap();
         assert_eq!(img.width(), 160);
         assert_eq!(img.height(), 120);
     }

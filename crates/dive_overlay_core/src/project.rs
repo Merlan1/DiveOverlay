@@ -10,7 +10,7 @@ use crate::batch::{BatchClip, LogEntry};
 use crate::csv_data::parse_duration_to_seconds;
 use crate::dives::{place_clips, ClipSync, DiveSpan};
 use crate::error::CoreError;
-use crate::ffprobe::probe_video;
+use crate::ffprobe::{probe_video, Rotation, VideoInfo};
 use crate::settings::Settings;
 use crate::sync::derive_output_path;
 
@@ -48,6 +48,8 @@ pub struct ProjectClip {
     /// The dive the user settled on, as an index into `Project::logs`.
     /// `Some(None)` is "none of them", `None` leaves it to the clocks.
     pub dive: Option<Option<usize>>,
+    /// `None` goes by what the camera noted.
+    pub rotation: Option<Rotation>,
 }
 
 impl ProjectClip {
@@ -84,6 +86,9 @@ impl Project {
             });
             if let Some(dive_time) = &clip.dive_time {
                 json["dive_time"] = json!(dive_time);
+            }
+            if let Some(rotation) = clip.rotation {
+                json["rotation"] = json!(rotation.as_str());
             }
             if let Some(dive) = clip.dive {
                 json["log"] = json!(dive);
@@ -151,6 +156,7 @@ impl Project {
                 video_path,
                 video_sync_sec: clip["video_sync_sec"].as_f64().unwrap_or(0.0),
                 dive_time,
+                rotation: clip["rotation"].as_str().and_then(Rotation::parse),
                 dive: clip.get("log").map(|log| {
                     let index = log.as_u64().map(|index| index as usize);
                     index.filter(|index| *index < logs.len())
@@ -188,6 +194,7 @@ impl Project {
             .iter()
             .map(|clip| {
                 let info = probe_video(&clip.video_path).ok();
+                let noted_rotation = info.as_ref().map_or(Rotation::Original, VideoInfo::rotation);
                 let mut placement = info.map(|info| info.new_placement()).unwrap_or_default();
                 placement.sync = clip.sync();
                 placement.dive = clip.dive.flatten();
@@ -196,6 +203,8 @@ impl Project {
                     video_path: clip.video_path.clone(),
                     output_path: clip.output_path.clone(),
                     placement,
+                    noted_rotation,
+                    rotation: clip.rotation,
                 }
             })
             .collect();
@@ -256,6 +265,7 @@ mod tests {
             video_sync_sec: 1.5,
             dive_time: dive_time.map(str::to_string),
             dive,
+            rotation: dive_time.map(|_| Rotation::Half),
         };
         let log = |label: &str| ProjectLog {
             path: dir.join("day.csv"),

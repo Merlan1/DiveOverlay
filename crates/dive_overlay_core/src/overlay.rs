@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use ab_glyph::{FontRef, PxScale};
@@ -42,7 +43,7 @@ pub fn build_overlay_lines(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if fields.contains(&Field::Time) {
-        lines.push(format!("Dive time: {}", format_duration(dive_sec)));
+        lines.push(dive_time_line(dive_sec));
     }
 
     if let Some(idx) = choose_sample_index(times, dive_sec) {
@@ -52,6 +53,8 @@ pub fn build_overlay_lines(
             }
             let value = match field {
                 Field::MaxDepth => max_depth_so_far(samples, times, dive_sec, idx, interpolate)
+                    .and_then(|depth| format_field_value(field, depth, units)),
+                Field::MeanDepth => mean_depth_so_far(samples, times, dive_sec)
                     .and_then(|depth| format_field_value(field, depth, units)),
                 Field::Rate => {
                     ascent_rate(samples, times, dive_sec).and_then(|rate| format_field_value(field, rate, units))
@@ -87,18 +90,70 @@ fn max_depth_so_far(
     logged.chain(now).reduce(f64::max)
 }
 
+/// The average depth from the first sample on. Weighted by time, as samples
+/// needn't be evenly spaced.
+fn mean_depth_so_far(samples: &[DiveSample], times: &[f64], dive_sec: f64) -> Option<f64> {
+    let split = times.partition_point(|&t| t <= dive_sec);
+    let logged = samples[..split]
+        .iter()
+        .filter_map(|s| Some((s.elapsed_sec, s.depth_m?)));
+    let now = depth_on_curve(samples, times, dive_sec).map(|depth| (dive_sec, depth));
+    let mut points = logged.chain(now);
+    let first = points.next()?;
+    let (mut last, mut area) = (first, 0.0);
+    for point in points {
+        area += (point.0 - last.0) * (point.1 + last.1) / 2.0;
+        last = point;
+    }
+    let duration = last.0 - first.0;
+    Some(if duration > 0.0 { area / duration } else { first.1 })
+}
+
+/// Every text the info box can show during the dive, with all digits as 0:
+/// they are equally wide, which leaves a handful of texts to measure.
+fn possible_lines(fields: &[Field], samples: &[DiveSample], times: &[f64], units: UnitSystem) -> BTreeSet<String> {
+    let mut lines = BTreeSet::new();
+    let mut add = |line: Option<String>| {
+        lines.extend(line.map(|line| line.replace(|c: char| c.is_ascii_digit(), "0")));
+    };
+    for sample in samples {
+        for &field in fields {
+            match field {
+                Field::Time => add(Some(dive_time_line(sample.elapsed_sec))),
+                // Neither gets deeper than the samples.
+                Field::MaxDepth | Field::MeanDepth => {
+                    add(sample.depth_m.and_then(|depth| format_field_value(field, depth, units)));
+                }
+                // Fastest when one end of the averaged time is at a sample.
+                Field::Rate => {
+                    for sec in [-RATE_EACH_WAY_SEC, 0.0, RATE_EACH_WAY_SEC].map(|by| sample.elapsed_sec + by) {
+                        add(ascent_rate(samples, times, sec).and_then(|rate| format_field_value(field, rate, units)));
+                    }
+                }
+                _ => add(value_for_field(sample, field, units)),
+            }
+        }
+    }
+    lines
+}
+
+fn dive_time_line(dive_sec: f64) -> String {
+    format!("Dive time: {}", format_duration(dive_sec))
+}
+
+const RATE_EACH_WAY_SEC: f64 = 10.0;
+
 /// The ascent rate in m/min, averaged over the seconds around `dive_sec`:
 /// depth is logged in steps of 0.1 m, so from one sample to the next it jumps.
 fn ascent_rate(samples: &[DiveSample], times: &[f64], dive_sec: f64) -> Option<f64> {
-    const EACH_WAY_SEC: f64 = 10.0;
     let with_depth = |sample: &&DiveSample| sample.depth_m.is_some();
     let first = samples.iter().find(with_depth)?.elapsed_sec;
     let last = samples.iter().rev().find(with_depth)?.elapsed_sec;
     if !(first..=last).contains(&dive_sec) {
         return None;
     }
-    let from = (dive_sec - EACH_WAY_SEC).max(first);
-    let to = (dive_sec + EACH_WAY_SEC).min(last);
+    let from = (dive_sec - RATE_EACH_WAY_SEC).max(first);
+    let to = (dive_sec + RATE_EACH_WAY_SEC).min(last);
     let risen = depth_on_curve(samples, times, from)? - depth_on_curve(samples, times, to)?;
     (to > from).then(|| risen / (to - from) * 60.0)
 }
@@ -194,6 +249,15 @@ pub struct OverlayCache {
     /// Counts renderings, so that a frontend showing the tiles itself knows
     /// which ones are new.
     renderings: u64,
+    info_width: Option<InfoWidth>,
+}
+
+/// What the info box has to have room for, and what that was worked out from.
+struct InfoWidth {
+    fields: Vec<Field>,
+    samples: Vec<DiveSample>,
+    units: UnitSystem,
+    lines: BTreeSet<String>,
 }
 
 struct CachedTile {
@@ -227,6 +291,23 @@ struct CachedGraph {
 impl OverlayCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes the info box wide enough for everything it shows during this
+    /// dive, so that it doesn't change size with the text. Cheap to call again
+    /// with the same dive. Without it, the box fits its current text.
+    pub fn fix_info_width(&mut self, fields: &[Field], samples: &[DiveSample], times: &[f64], units: UnitSystem) {
+        let known = self.info_width.as_ref();
+        if known.is_some_and(|w| w.units == units && w.fields == fields && w.samples == samples) {
+            return;
+        }
+        self.info_width = Some(InfoWidth {
+            fields: fields.to_vec(),
+            samples: samples.to_vec(),
+            units,
+            lines: possible_lines(fields, samples, times, units),
+        });
+        self.tile = None;
     }
 }
 
@@ -287,13 +368,14 @@ impl OverlayMetrics {
 /// (alpha baked in) with opaque text drawn on top. The tile carries its own
 /// alpha channel so it can be composited onto any frame later without
 /// redoing font/text work.
-fn render_tile(lines: &[String], metrics: &OverlayMetrics, rendering: u64) -> CachedTile {
+fn render_tile(lines: &[String], room_for: &BTreeSet<String>, metrics: &OverlayMetrics, rendering: u64) -> CachedTile {
     let padding = metrics.padding;
     let scale = metrics.font;
     let font = font();
 
     let box_w = lines
         .iter()
+        .chain(room_for)
         .map(|line| text_size(scale, font, line).0 as i32)
         .max()
         .unwrap_or(0)
@@ -942,7 +1024,9 @@ impl OverlayCache {
             let current = matches!(&self.tile, Some(tile) if tile.metrics == metrics && tile.lines == lines);
             if !current {
                 self.renderings += 1;
-                self.tile = Some(render_tile(lines, &metrics, self.renderings));
+                let nothing = BTreeSet::new();
+                let room_for = self.info_width.as_ref().map_or(&nothing, |width| &width.lines);
+                self.tile = Some(render_tile(lines, room_for, &metrics, self.renderings));
             }
         }
 
@@ -1054,6 +1138,7 @@ fn converted<'a>(cached: &'a mut Option<(ColorRange, YuvTile)>, image: &RgbaImag
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::FIELDS;
 
     fn draw_overlay(img: &mut RgbImage, lines: &[String], cache: &mut OverlayCache) {
         draw(img, lines, None, &Look::default(), cache);
@@ -1370,6 +1455,59 @@ mod tests {
 
         let lines = build_overlay_lines(&[Field::Depth], &samples, &times, 15.0, true, UnitSystem::Metric);
         assert_eq!(lines, vec!["Depth: 4.4 m".to_string()]);
+    }
+
+    #[test]
+    fn mean_depth_counts_time_not_samples() {
+        // 100 s at 10 m in one step, then up to the surface in many.
+        let mut samples = vec![sample(0.0, 10.0), sample(100.0, 10.0)];
+        samples.extend((1..=10).map(|i| sample(100.0 + f64::from(i) * 2.0, 10.0 - f64::from(i))));
+        let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
+        let mean = |sec| mean_depth_so_far(&samples, &times, sec);
+        assert_eq!(mean(-1.0), None);
+        assert_eq!(mean(0.0), Some(10.0));
+        assert_eq!(mean(50.0), Some(10.0));
+        let whole = (1000.0 + 100.0) / 120.0;
+        assert!((mean(120.0).unwrap() - whole).abs() < 1e-9);
+        assert_eq!(mean(500.0), mean(120.0), "the dive is over");
+    }
+
+    #[test]
+    fn the_info_box_keeps_its_width_during_a_dive() {
+        let mut samples: Vec<DiveSample> = (0..=400)
+            .map(|i| {
+                let sec = f64::from(i) * 10.0;
+                sample(
+                    sec,
+                    18.0 * (sec / 4000.0 * std::f64::consts::PI).sin() + 4.0 * (sec / 35.0).sin().abs(),
+                )
+            })
+            .collect();
+        for (i, sample) in samples.iter_mut().enumerate() {
+            sample.temp_c = Some(12.0 - i as f64 * 0.01);
+            sample.heart_rate = Some(80.0 + i as f64 * 0.1);
+            sample.pressure_bar = Some(200.0 - i as f64 * 0.4);
+        }
+        let times: Vec<f64> = samples.iter().map(|s| s.elapsed_sec).collect();
+        for (units, height) in [(UnitSystem::Metric, 1080), (UnitSystem::Imperial, 2988)] {
+            let mut cache = OverlayCache::new();
+            cache.fix_info_width(&FIELDS, &samples, &times, units);
+            let mut widths = BTreeSet::new();
+            let mut narrower = 0;
+            for sec in (0..4000).step_by(7).map(f64::from) {
+                let lines = build_overlay_lines(&FIELDS, &samples, &times, sec, false, units);
+                let frame = (height * 16 / 9, height);
+                let width = |cache: &mut OverlayCache| {
+                    let [info, _] = cache.tiles(&lines, None, &Look::default(), frame);
+                    info.unwrap().image.width()
+                };
+                let fixed = width(&mut cache);
+                narrower += usize::from(width(&mut OverlayCache::new()) < fixed);
+                widths.insert(fixed);
+            }
+            assert_eq!(widths.len(), 1, "{widths:?}");
+            assert!(narrower > 100, "the text alone should have varied");
+        }
     }
 
     #[test]

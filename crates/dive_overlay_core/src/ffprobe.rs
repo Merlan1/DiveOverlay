@@ -388,6 +388,99 @@ fn parse_ffprobe_json(bytes: &[u8]) -> Result<VideoInfo, CoreError> {
     })
 }
 
+/// How far the recorded picture is turned to be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    Original,
+    Clockwise,
+    Counterclockwise,
+    Half,
+}
+
+pub const ROTATIONS: [Rotation; 4] = [
+    Rotation::Original,
+    Rotation::Clockwise,
+    Rotation::Counterclockwise,
+    Rotation::Half,
+];
+
+impl Rotation {
+    pub fn parse(name: &str) -> Option<Self> {
+        ROTATIONS.into_iter().find(|rotation| rotation.as_str() == name)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Rotation::Original => "original",
+            Rotation::Clockwise => "90cw",
+            Rotation::Counterclockwise => "90ccw",
+            Rotation::Half => "180",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Rotation::Original => "Original",
+            Rotation::Clockwise => "90\u{b0} clockwise",
+            Rotation::Counterclockwise => "90\u{b0} counterclockwise",
+            Rotation::Half => "180\u{b0}",
+        }
+    }
+
+    /// As in a file's display matrix, which counts counterclockwise.
+    pub(crate) fn tag_deg(self) -> i32 {
+        match self {
+            Rotation::Original => 0,
+            Rotation::Clockwise => -90,
+            Rotation::Counterclockwise => 90,
+            Rotation::Half => 180,
+        }
+    }
+
+    fn from_tag(deg: i32) -> Self {
+        match deg.rem_euclid(360) {
+            45..=134 => Rotation::Counterclockwise,
+            135..=224 => Rotation::Half,
+            225..=314 => Rotation::Clockwise,
+            _ => Rotation::Original,
+        }
+    }
+
+    /// The ffmpeg filter that turns the picture.
+    pub(crate) fn filter(self) -> Option<&'static str> {
+        match self {
+            Rotation::Original => None,
+            Rotation::Clockwise => Some("transpose=clock"),
+            Rotation::Counterclockwise => Some("transpose=cclock"),
+            Rotation::Half => Some("hflip,vflip"),
+        }
+    }
+
+    fn swaps_dimensions(self) -> bool {
+        matches!(self, Rotation::Clockwise | Rotation::Counterclockwise)
+    }
+}
+
+impl VideoInfo {
+    /// What the camera noted about how it was held. Under water that's often
+    /// wrong.
+    pub fn rotation(&self) -> Rotation {
+        Rotation::from_tag(self.rotation_deg)
+    }
+
+    /// The same clip with the rotation the user chose, if any, in place of the
+    /// camera's.
+    pub fn rotated(mut self, chosen: Option<Rotation>) -> Self {
+        if let Some(chosen) = chosen {
+            if chosen.swaps_dimensions() != self.rotation().swaps_dimensions() {
+                std::mem::swap(&mut self.width, &mut self.height);
+            }
+            self.rotation_deg = chosen.tag_deg();
+        }
+        self
+    }
+}
+
 pub fn probe_video(video_path: &Path) -> Result<VideoInfo, CoreError> {
     let output = command("ffprobe")
         .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])

@@ -58,11 +58,11 @@ cargo run --release --bin dive_overlay_gui
 
 Files and folders given on the command line, opened with the program or dropped onto its icon are added right away.
 
-Add your dive logs and clips (drag them onto the window, or use **Add folder...** for every video and dive log in a folder at once), set fields, choose a mode and codec/preset/hardware acceleration, sync one clip, then start processing.
+Add your dive logs and clips (drag them onto the window, or use **Add folder...** for every video and dive log in a folder at once), choose the values to show, the mode and the codec, sync one clip, then start processing.
 
 ![The main window with three dive logs and 22 clips: one clip is synced by hand, the others are placed automatically](screenshots/gui.png)
 
-Your settings are kept for the next start; **Reset settings** brings back the defaults.
+**More settings** holds what rarely needs changing: hardware acceleration, the encoder preset, interpolation, column mapping and **Reset settings**, which brings back the defaults. Your settings are kept for the next start.
 
 **Save project...** keeps the logs, clips, sync points and settings in a `.diveoverlay` file; open it again with **Open project...** or by dropping it onto the window. Files in the same folder are stored relative to it, so you can move the folder. The CLI renders the same file, see below.
 
@@ -72,7 +72,7 @@ Your settings are kept for the next start; **Reset settings** brings back the de
 
 If a clip can't be processed, the log says why and the run goes on with the next one. When clips are being combined, only that dive's video is left out.
 
-**Sync preview** (select a clip → *Sync preview*) walks the two steps in order:
+**Sync preview** (double-click a clip's dive time, or select the clip → *Sync preview*) walks the two steps in order:
 
 1. The `-1 min … +1 min` buttons scrub the **video sync point** and re-seek the clip. Use them to land on the frame where the dive computer is readable; the readout shows the position and the clip length, and scrubbing stops at both ends of the video.
 2. Type the dive time the computer reads in that frame into the **CSV sync** field. The overlay redraws as you type, so you can check it against what's on screen — if the two agree, the clip is synced.
@@ -86,6 +86,7 @@ With several clips:
 - **Combine each dive's clips into one video** — same behavior as `--merge-output` below: clips are sorted by dive time, joined back-to-back, and only the combined file is kept. With several dives, each gets its own file with the log's name appended (`day_Dive1.mp4`).
 - **Auto-sync the other clips from their recording times** (on by default) — sync one clip by hand; the others follow from how much later they started recording. This reaches across dives if the logs have a date and time, to within about a second, as long as it's the same camera and dive computer and neither clock was changed in between. Syncing another clip by hand overrides it, and the clips recorded nearest to it in the same dive then follow that one; clear its **CSV sync** field to undo.
 - **No synced clip yet?** The preview suggests the dive time according to the clocks, and **Use** accepts it. Camera and dive computer are easily minutes apart, so check it against the picture. Suggestions you haven't accepted are never exported.
+- **Clip upside down or sideways?** Turn it in the table's **Rotation** column or in the sync preview. Each clip starts with what the camera noted about how it was held, which is often wrong under water; *Original* is the picture as it was recorded.
 - **Add clips...** imports any number of clips at once, in recording order.
 
 ### CLI — a whole day at once
@@ -202,6 +203,7 @@ Combining works with `--auto-sync` too, which is the usual pairing: sync one bas
 | `--quality small\|standard\|high\|best` | Picture quality against file size, or a number from 10 (best) to 40 on x264's CRF scale. Other encoders get the closest setting of their own |
 | `--resolution original\|4k\|1080p\|720p` | Scales the output down to fit that size, never up (overlay mode only) |
 | `--hw-accel` | Hardware encoding (Intel Quick Sync, NVIDIA NVENC, or AMD AMF) for H264/H265, falling back to software automatically; the actual encoder used is printed/shown |
+| `--rotate VIDEO=ROTATION` | Turn a video: `original` (as recorded), `90cw`, `90ccw` or `180`, for a file name or `all`; repeatable. Otherwise what the camera noted counts |
 | `--show-graph` | Small depth-profile graph (overlay mode only) |
 | `--graph-style so-far\|dot\|playhead` | `so-far` (default) draws the profile up to the current moment; `dot` and `playhead` show the whole dive from the start and mark the current position with a dot or a vertical line. Implies `--show-graph` |
 | `--info-position`, `--graph-position` | Where the info box and the depth profile go: `top-left`, `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom` or `bottom-right`. Append distances in percent of the picture to fine-tune, such as `top-right:2,5`. If both want the same place, the info box moves next to the profile |
@@ -218,6 +220,7 @@ Fields for `--fields`, in the order they should appear:
 | --- | --- |
 | `time`, `depth`, `temp`, `pressure`, `hr` | Dive time, depth, temperature, tank pressure and heart rate |
 | `maxdepth` | Deepest point so far |
+| `meandepth` | Average depth so far, weighted by time |
 | `rate` | Ascent or descent rate, averaged over 20 seconds |
 | `deco` | No-stop time, or the next deco stop |
 | `gas` | Gas being breathed |

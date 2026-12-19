@@ -512,6 +512,7 @@ mod tests {
             output_path: PathBuf::from("out.mp4"),
             dive_start_sec,
             video_start_utc: None,
+            rotation: None,
         }
     }
 
@@ -644,6 +645,7 @@ mod tests {
             output_path: dir.join("out.mp4"),
             dive_start_sec: 0.0,
             video_start_utc: None,
+            rotation: None,
         }];
         assert!(plan_merge(&mut jobs, &clip).is_err());
     }
