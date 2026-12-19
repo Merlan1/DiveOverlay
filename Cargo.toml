@@ -12,3 +12,11 @@ edition = "2021"
 
 [profile.release]
 opt-level = 3
+
+# Debug builds work on whole pictures too. Unoptimized, the sync preview plays at
+# 4 pictures a second instead of 30. Only the frontends are left as they are.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.dive_overlay_core]
+opt-level = 2
